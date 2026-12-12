@@ -1,0 +1,16 @@
+.DS_Store
+/external/
+/references/
+/docs/
+.env*
+credentials*
+*.pem
+*.key
+.vibe-state/
+.vibe-runs/
+node_modules/
+dist/
+coverage/
+evidence/
+test-results/
+playwright-report/
