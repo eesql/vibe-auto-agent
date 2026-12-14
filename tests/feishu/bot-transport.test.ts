@@ -6,6 +6,7 @@ import {
   parseUserMessageEvent,
   consumeNextCardAction,
   consumeNextUserMessage,
+  updateCardAfterAction,
 } from "../../src/feishu/bot-transport.js";
 
 describe("Feishu Bot Transport", () => {
@@ -70,8 +71,50 @@ describe("Feishu Bot Transport", () => {
       decision: "approve",
     });
 
-    // Also test direct parser with flat payload
+    // Also test direct parser with flat payload and lark-cli v1.0.100 flattened card.action.trigger shape
     expect(parseCardActionEvent({ operator: { open_id: "ou_2" }, action: { value: { ok: 1 } } }).actorOpenId).toBe("ou_2");
+
+    const v100Flat = parseCardActionEvent({
+      type: "card.action.trigger",
+      operator_id: "ou_5bafdbec66bc207ed4c2bbbf5eecc67f",
+      message_id: "om_123",
+      chat_id: "oc_456",
+      token: "c-flat-token",
+      action_value: JSON.stringify({ action: "approve", gate: "G4", taskId: "t_live_001" }),
+    });
+    expect(v100Flat.actorOpenId).toBe("ou_5bafdbec66bc207ed4c2bbbf5eecc67f");
+    expect(v100Flat.messageId).toBe("om_123");
+    expect(v100Flat.chatId).toBe("oc_456");
+    expect(v100Flat.cardToken).toBe("c-flat-token");
+    expect(v100Flat.actionValue).toEqual({ action: "approve", gate: "G4", taskId: "t_live_001" });
+  });
+
+  it("updates interactive card UI after click and strips action buttons", async () => {
+    const execFn = vi.fn().mockResolvedValue({
+      exitCode: 0,
+      stdout: JSON.stringify({ ok: true, identity: "bot", data: {} }),
+      stderr: "",
+    });
+    const card = buildHitlCard("G1", {
+      taskId: "t_live_001",
+      appName: "ip-mgmt-platform",
+      summary: "确认轻型需求规格",
+    });
+
+    await updateCardAfterAction("c-token-123", card, "✅ 已由 孙自立 确认通过", { execFn });
+
+    const [, args] = execFn.mock.calls[0];
+    expect(args).toContain("api");
+    expect(args).toContain("POST");
+    expect(args).toContain("/open-apis/interactive/v1/card/update");
+    const dataIdx = args.indexOf("--data");
+    const payload = JSON.parse(args[dataIdx + 1]) as {
+      token: string;
+      card: { elements: Array<Record<string, unknown>> };
+    };
+    expect(payload.token).toBe("c-token-123");
+    expect(payload.card.elements.some((el) => el.tag === "action")).toBe(false);
+    expect(JSON.stringify(payload.card.elements)).toContain("✅ 已由 孙自立 确认通过");
   });
 
   it("parses im.message.receive_v1 NDJSON event", async () => {

@@ -171,6 +171,8 @@ export async function sendBotText(
 
 /**
  * Parses a raw `card.action.trigger` NDJSON event object.
+ * Supports both nested (`event.operator.open_id` / `event.action.value`)
+ * and flat `lark-cli v1.0.100` (`operator_id` / JSON-string `action_value`) payloads.
  */
 export function parseCardActionEvent(
   raw: Record<string, unknown>,
@@ -193,27 +195,102 @@ export function parseCardActionEvent(
       : {};
 
   const actorOpenId =
-    typeof operator.open_id === "string"
-      ? operator.open_id
-      : typeof event.open_id === "string"
-        ? event.open_id
-        : "";
-  const actionValue =
-    action.value && typeof action.value === "object" && !Array.isArray(action.value)
-      ? (action.value as Record<string, unknown>)
-      : {};
+    typeof event.operator_id === "string"
+      ? event.operator_id
+      : typeof operator.open_id === "string"
+        ? operator.open_id
+        : typeof event.open_id === "string"
+          ? event.open_id
+          : "";
+
+  let actionValue: Record<string, unknown> = {};
+  if (
+    action.value &&
+    typeof action.value === "object" &&
+    !Array.isArray(action.value)
+  ) {
+    actionValue = action.value as Record<string, unknown>;
+  } else if (typeof event.action_value === "string") {
+    try {
+      const parsed = JSON.parse(event.action_value) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        actionValue = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore malformed JSON string
+    }
+  } else if (
+    event.action_value &&
+    typeof event.action_value === "object" &&
+    !Array.isArray(event.action_value)
+  ) {
+    actionValue = event.action_value as Record<string, unknown>;
+  }
 
   return {
     actorOpenId,
     actionValue,
     cardToken: typeof event.token === "string" ? event.token : undefined,
     messageId:
-      typeof context.open_message_id === "string"
-        ? context.open_message_id
-        : undefined,
+      typeof event.message_id === "string"
+        ? event.message_id
+        : typeof context.open_message_id === "string"
+          ? context.open_message_id
+          : undefined,
     chatId:
-      typeof context.open_chat_id === "string" ? context.open_chat_id : undefined,
+      typeof event.chat_id === "string"
+        ? event.chat_id
+        : typeof context.open_chat_id === "string"
+          ? context.open_chat_id
+          : undefined,
   };
+}
+
+/**
+ * Updates an interactive Feishu card after a button click using its callback token,
+ * replacing action buttons with a resolved status note so the UI reflects the click.
+ */
+export async function updateCardAfterAction(
+  token: string,
+  card: FeishuCardJson,
+  statusText: string,
+  opts: { execFn?: ExecFn; cwd?: string } = {},
+): Promise<void> {
+  if (!token) {
+    throw new Error("updateCardAfterAction requires a non-empty callback token");
+  }
+  const resolvedElements = card.elements
+    .filter((el) => el.tag !== "action")
+    .concat([
+      {
+        tag: "note",
+        elements: [{ tag: "plain_text", content: statusText }],
+      },
+    ]);
+
+  const body = {
+    token,
+    card: {
+      config: card.config,
+      header: card.header,
+      elements: resolvedElements,
+    },
+  };
+
+  await runLarkCli(
+    [
+      "api",
+      "POST",
+      "/open-apis/interactive/v1/card/update",
+      "--data",
+      JSON.stringify(body),
+    ],
+    {
+      identity: "bot",
+      cwd: opts.cwd,
+      execFn: opts.execFn,
+    },
+  );
 }
 
 /**
