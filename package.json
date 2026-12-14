@@ -6,7 +6,8 @@
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "build": "tsc"
+    "build": "tsc",
+    "preflight": "npm run build && node dist/scripts/pilot-preflight.js"
   },
   "dependencies": {
     "zod": "^3.24.2"

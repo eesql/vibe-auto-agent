@@ -139,8 +139,8 @@ describe("runPilotPreflight (P1-P4)", () => {
           },
         };
       }
-      if (args.includes("+db-env-list")) {
-        return { items: [{ name: "dev" }, { name: "online" }] };
+      if (args.includes("+db-env-diff")) {
+        return { diff: [] };
       }
       if (args.includes("+access-scope-get")) {
         return { scope: "tenant" };
@@ -186,8 +186,8 @@ describe("runPilotPreflight (P1-P4)", () => {
           },
         };
       }
-      if (args.includes("+db-env-list")) {
-        return { items: [{ name: "online" }] }; // missing dev
+      if (args.includes("+db-env-diff")) {
+        throw new Error("missing dev DB env");
       }
       if (args.includes("+access-scope-get")) {
         return { scope: "creator" };

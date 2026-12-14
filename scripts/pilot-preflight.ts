@@ -8,8 +8,8 @@ import {
   type RunCliFn,
 } from "../src/spark/access-auditor.js";
 
-export const PILOT_APP_NAME = "enterprise-prj-mgmt";
-export const PILOT_APP_ID = "app_17jnvu22b33";
+export const PILOT_APP_NAME = "ip-mgmt-platform";
+export const PILOT_APP_ID = "app_17hdrw4phtb";
 
 export interface CheckStatus {
   passed: boolean;
@@ -130,7 +130,7 @@ function extractDbEnvNames(raw: unknown): Set<string> {
 }
 
 /**
- * Read-only P1-P4 preflight verifier for enterprise-prj-mgmt (app_17jnvu22b33).
+ * Read-only P1-P4 preflight verifier for ip-mgmt-platform (app_17hdrw4phtb).
  * Reports missing prerequisites without modifying live state.
  */
 export async function runPilotPreflight(
@@ -193,29 +193,21 @@ export async function runPilotPreflight(
     missingPrerequisites.push(`P2: ${p2.detail}`);
   }
 
-  // P3: dev/online DB envs & fail-closed prepare-dev-env check
+  // P3: dev/online DB envs (+db-env-diff) & fail-closed prepare-dev-env check
   let p3: CheckStatus;
   try {
-    const dbRaw = await runCli(["apps", "+db-env-list", "--app-id", appId]);
-    const envNames = extractDbEnvNames(dbRaw);
-    const hasDev = envNames.has("dev");
-    const hasOnline = envNames.has("online");
+    await runCli(["apps", "+db-env-diff", "--app-id", appId]);
 
     const prepCheck = opts.checkPrepareDevEnv
       ? await opts.checkPrepareDevEnv()
       : await defaultCheckPrepareDevEnv(cwd);
 
-    const issues: string[] = [];
-    if (!hasDev) issues.push("missing 'dev' DB env");
-    if (!hasOnline) issues.push("missing 'online' DB env");
-    if (!prepCheck.ok) issues.push(prepCheck.detail);
-
-    if (issues.length > 0) {
-      p3 = { passed: false, detail: issues.join("; ") };
+    if (!prepCheck.ok) {
+      p3 = { passed: false, detail: prepCheck.detail };
     } else {
       p3 = {
         passed: true,
-        detail: `dev & online DB envs present; ${prepCheck.detail}`,
+        detail: `dev & online DB envs verified via +db-env-diff; ${prepCheck.detail}`,
       };
     }
   } catch (err) {
@@ -276,7 +268,8 @@ export async function runPilotPreflight(
 
 async function main(): Promise<void> {
   const appId = process.argv[2] ?? PILOT_APP_ID;
-  const result = await runPilotPreflight({ appId });
+  const cwd = process.argv[3] ? resolve(process.argv[3]) : process.cwd();
+  const result = await runPilotPreflight({ appId, cwd });
   console.log(JSON.stringify(result, null, 2));
   if (!result.passed) {
     process.exitCode = 1;

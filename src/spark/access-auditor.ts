@@ -152,6 +152,9 @@ export async function auditFourPermissions(
     if (code) {
       seenRoleCodes.add(code);
     }
+    if (roleId) {
+      seenRoleCodes.add(roleId);
+    }
 
     const roleMembersPayload = roleId
       ? unwrapPayload(
