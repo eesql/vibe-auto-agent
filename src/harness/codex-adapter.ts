@@ -26,11 +26,7 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
       req.allowedToolsProfile === "read_only"
         ? "read-only"
         : "workspace-write";
-    const args = ["exec", "--sandbox", sandboxMode];
-    if (req.freshContext) {
-      args.push("--fresh");
-    }
-    args.push(prompt);
-    return args;
+    // codex v0.177.3+ does not support --fresh; each `codex exec` runs as a fresh process.
+    return ["exec", "--sandbox", sandboxMode, prompt];
   }
 }

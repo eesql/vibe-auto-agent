@@ -1,4 +1,4 @@
-import type { AppConfig } from "../config/schema.js";
+import type { AppConfig, ReviewMode } from "../config/schema.js";
 import type {
   HarnessAdapter,
   HarnessId,
@@ -13,6 +13,10 @@ export interface HarnessSelection {
   freshContext: boolean;
 }
 
+export interface SelectHarnessOptions {
+  reviewMode?: ReviewMode;
+}
+
 /**
  * Resolves the configured default coding harness ID from AppConfig.
  */
@@ -22,14 +26,34 @@ export function resolveCodingHarnessId(config: AppConfig): HarnessId {
 
 /**
  * Selects the HarnessAdapter, tool profile, and context isolation policy for a phase.
- * Enforces Q3 Option A cross-harness adversarial review with no same-harness fallback.
+ * Supports Q3 Option A cross-harness adversarial review (default, no same-harness fallback)
+ * and V1 configurable `isolated_subagent` review (requires `supportsSubagents: true`).
  */
 export function selectHarnessForPhase(
   phase: PhaseRequest["phase"],
   codingHarnessId: HarnessId,
   registry: Map<string, HarnessAdapter>,
+  opts: SelectHarnessOptions = {},
 ): HarnessSelection {
   if (phase === "review") {
+    const reviewMode = opts.reviewMode ?? "cross_harness";
+    if (reviewMode === "isolated_subagent") {
+      const codingAdapter = registry.get(codingHarnessId);
+      if (!codingAdapter) {
+        throw new Error(`Coding harness adapter "${codingHarnessId}" is not registered`);
+      }
+      if (!codingAdapter.capabilities.supportsSubagents) {
+        throw new Error(
+          `isolated_subagent review mode requires a harness with subagent support; "${codingHarnessId}" does not support subagents`,
+        );
+      }
+      return {
+        adapter: codingAdapter,
+        enforcedProfile: "read_only",
+        freshContext: true,
+      };
+    }
+
     const reviewHarnessId: HarnessId =
       codingHarnessId === "antigravity" ? "codex" : "antigravity";
     const reviewAdapter = registry.get(reviewHarnessId);

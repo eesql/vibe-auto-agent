@@ -224,4 +224,114 @@ describe("Requirement Collector", () => {
     expect(saved).not.toContain("u-abcdef1234567890");
     expect(saved).not.toContain("my_secret_key_999");
   });
+
+  it("downloads IM image resources safely into inputs/attachments/ via bot identity", async () => {
+    const cli = vi.fn().mockImplementation(async (args: string[]) => {
+      const outIdx = args.indexOf("--output");
+      const outPath = args[outIdx + 1];
+      await fs.writeFile(outPath, Buffer.from("fake-png-bytes"));
+      return { ok: true, path: outPath };
+    });
+
+    const bundle = await collectInputs(
+      {
+        taskId: "t_intake_img",
+        runsDir: tmpDir,
+        rawMessage: "附上报错截图",
+        imResources: [
+          {
+            messageId: "om_img_1",
+            fileKey: "img_v3_001",
+            type: "image",
+            fileName: "error-screen.png",
+          },
+        ],
+      },
+      { runCli: cli },
+    );
+
+    expect(cli).toHaveBeenCalledTimes(1);
+    const args = cli.mock.calls[0][0];
+    expect(args.slice(0, 8)).toEqual([
+      "im",
+      "+messages-resources-download",
+      "--message-id",
+      "om_img_1",
+      "--file-key",
+      "img_v3_001",
+      "--type",
+      "image",
+    ]);
+    expect(cli.mock.calls[0][1]).toEqual({ identity: "bot" });
+
+    const expectedPath = path.join(
+      tmpDir,
+      "t_intake_img",
+      "inputs",
+      "attachments",
+      "error-screen.png",
+    );
+    expect(bundle.artifactPaths).toContain(expectedPath);
+    const bytes = await fs.readFile(expectedPath, "utf8");
+    expect(bytes).toBe("fake-png-bytes");
+  });
+
+  it("rejects path traversal filenames and oversized IM resources", async () => {
+    const cli = vi.fn();
+
+    await expect(
+      collectInputs(
+        {
+          taskId: "t_intake_traversal",
+          runsDir: tmpDir,
+          rawMessage: "evil",
+          imResources: [
+            {
+              messageId: "om_bad",
+              fileKey: "fk_bad",
+              type: "file",
+              fileName: "../../evil.sh",
+            },
+          ],
+        },
+        { runCli: cli },
+      ),
+    ).rejects.toThrow(/invalid resource filename/i);
+    expect(cli).not.toHaveBeenCalled();
+
+    const oversizedCli = vi.fn().mockImplementation(async (args: string[]) => {
+      const outPath = args[args.indexOf("--output") + 1];
+      await fs.writeFile(outPath, Buffer.alloc(64, 1));
+      return { ok: true };
+    });
+
+    await expect(
+      collectInputs(
+        {
+          taskId: "t_intake_big",
+          runsDir: tmpDir,
+          rawMessage: "too big",
+          maxResourceBytes: 32,
+          imResources: [
+            {
+              messageId: "om_big",
+              fileKey: "fk_big",
+              type: "image",
+              fileName: "big.png",
+            },
+          ],
+        },
+        { runCli: oversizedCli },
+      ),
+    ).rejects.toThrow(/exceeds max size/i);
+
+    const removedPath = path.join(
+      tmpDir,
+      "t_intake_big",
+      "inputs",
+      "attachments",
+      "big.png",
+    );
+    await expect(fs.access(removedPath)).rejects.toThrow();
+  });
 });

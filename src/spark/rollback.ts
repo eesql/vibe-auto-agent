@@ -319,3 +319,155 @@ export async function executeForwardRevert(
     rehearsalOnly: true,
   };
 }
+
+export interface OneClickRollbackRequest {
+  releaseProfile: "mvp" | "v1";
+  taskId: string;
+  appId: string;
+  appType: SparkAppType;
+  worktreeDir: string;
+  failedReleaseId: string;
+  lastGoodReleaseId?: string;
+  lastGoodCommitId?: string;
+  ericOpenId: string;
+  expectedIntentHash?: string;
+  rollbackApprovalToken: ApprovalToken;
+}
+
+export interface OneClickRollbackResult
+  extends Omit<ForwardRevertResult, "rehearsalOnly"> {
+  rehearsalOnly: false;
+  lastGoodReleaseId: string;
+  postRevertCanaryWindowsMinutes: readonly [5, 15];
+}
+
+function unwrapReleaseList(raw: unknown): Array<Record<string, unknown>> {
+  if (!raw || typeof raw !== "object") return [];
+  const obj = raw as Record<string, unknown>;
+  const data =
+    obj.data && typeof obj.data === "object"
+      ? (obj.data as Record<string, unknown>)
+      : obj;
+  if (Array.isArray(data.items)) {
+    return data.items.filter(
+      (x): x is Record<string, unknown> => Boolean(x && typeof x === "object"),
+    );
+  }
+  if (Array.isArray(data.releases)) {
+    return data.releases.filter(
+      (x): x is Record<string, unknown> => Boolean(x && typeof x === "object"),
+    );
+  }
+  return [];
+}
+
+/**
+ * Executes an Eric-gated V1 one-click forward-revert rollback:
+ * - Refuses execution when `releaseProfile !== "v1"`
+ * - Validates unconsumed, non-expired Eric approval token (and optional `expectedIntentHash`)
+ * - Resolves the previous `finished` release via `+release-list` / `+release-get` if omitted
+ * - Reuses `executeForwardRevert` (exact tree equality, no force-push)
+ * - Schedules a 15-minute post-revert Canary re-check window `[5, 15]`
+ */
+export async function executeOneClickRollback(
+  req: OneClickRollbackRequest,
+  deps: RollbackDeps,
+): Promise<OneClickRollbackResult> {
+  if (req.releaseProfile !== "v1") {
+    throw new RollbackError(
+      "FEATURE_DISABLED_UNTIL_V1",
+      "One-click rollback is disabled in MVP release profile",
+    );
+  }
+
+  const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
+  const token = req.rollbackApprovalToken;
+  if (
+    !token ||
+    token.consumedAtMs !== undefined ||
+    token.approverOpenId !== req.ericOpenId ||
+    nowMs >= token.expiresAtMs ||
+    (req.expectedIntentHash !== undefined &&
+      token.intentHash !== req.expectedIntentHash)
+  ) {
+    throw new RollbackError(
+      "INVALID_ROLLBACK_APPROVAL",
+      "Valid, unconsumed, intent-matched rollback approval token from Eric is required",
+    );
+  }
+
+  let lastGoodReleaseId = req.lastGoodReleaseId ?? "";
+  let lastGoodCommitId = req.lastGoodCommitId ?? "";
+
+  if (!lastGoodReleaseId) {
+    const listRaw = await deps.runCli([
+      "apps",
+      "+release-list",
+      "--app-id",
+      req.appId,
+      "--status",
+      "finished",
+      "--page-size",
+      "5",
+    ]);
+    const candidate = unwrapReleaseList(listRaw).find((item) => {
+      const rid =
+        typeof item.release_id === "string" ? item.release_id : "";
+      return rid.length > 0 && rid !== req.failedReleaseId;
+    });
+    if (!candidate || typeof candidate.release_id !== "string") {
+      throw new RollbackError(
+        "RELEASE_FAILED",
+        `No previous finished release found before ${req.failedReleaseId}`,
+      );
+    }
+    lastGoodReleaseId = candidate.release_id;
+  }
+
+  if (!lastGoodCommitId) {
+    const getRaw = (await deps.runCli([
+      "apps",
+      "+release-get",
+      "--app-id",
+      req.appId,
+      "--release-id",
+      lastGoodReleaseId,
+    ])) as Record<string, unknown>;
+    const releaseObj =
+      (getRaw?.release as Record<string, unknown> | undefined) ??
+      ((getRaw?.data as Record<string, unknown> | undefined)?.release as
+        | Record<string, unknown>
+        | undefined) ??
+      getRaw;
+    lastGoodCommitId =
+      typeof releaseObj?.commit_id === "string" ? releaseObj.commit_id : "";
+    if (!lastGoodCommitId) {
+      throw new RollbackError(
+        "RELEASE_FAILED",
+        `Missing commit_id for release ${lastGoodReleaseId}`,
+      );
+    }
+  }
+
+  const res = await executeForwardRevert(
+    {
+      taskId: req.taskId,
+      appId: req.appId,
+      appType: req.appType,
+      worktreeDir: req.worktreeDir,
+      failedReleaseId: req.failedReleaseId,
+      lastGoodReleaseId,
+      lastGoodCommitId,
+      ericOpenId: req.ericOpenId,
+      rollbackApprovalToken: req.rollbackApprovalToken,
+    },
+    deps,
+  );
+
+  return {
+    ...res,
+    rehearsalOnly: false,
+    lastGoodReleaseId,
+    postRevertCanaryWindowsMinutes: [5, 15],
+  };
+}

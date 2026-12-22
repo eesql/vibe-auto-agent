@@ -170,6 +170,27 @@ export async function sendBotText(
 }
 
 /**
+ * Updates an existing bot text message via `lark-cli im +messages-edit --as bot`.
+ */
+export async function editBotMessage(
+  messageId: string,
+  text: string,
+  opts: { execFn?: ExecFn; cwd?: string } = {},
+): Promise<void> {
+  if (!messageId) {
+    throw new Error("editBotMessage requires a non-empty messageId");
+  }
+  await runLarkCli(
+    ["im", "+messages-edit", "--message-id", messageId, "--text", text],
+    {
+      identity: "bot",
+      cwd: opts.cwd,
+      execFn: opts.execFn,
+    },
+  );
+}
+
+/**
  * Parses a raw `card.action.trigger` NDJSON event object.
  * Supports both nested (`event.operator.open_id` / `event.action.value`)
  * and flat `lark-cli v1.0.100` (`operator_id` / JSON-string `action_value`) payloads.
