@@ -154,10 +154,6 @@ export function startEventDaemon(opts: EventDaemonOptions): EventDaemonHandle {
     }
 
     const { eventId, eventType } = extractEventMeta(parsed, opts.eventKey);
-    if (eventId) {
-      const claim = claimProcessedEvent(opts.db, eventId, eventType);
-      if (claim.duplicate) return;
-    }
 
     if (eventType === "card.action.trigger") {
       const action = parseCardActionEvent(parsed);
@@ -166,6 +162,10 @@ export function startEventDaemon(opts: EventDaemonOptions): EventDaemonHandle {
         !isAllowed(action.actorOpenId, opts.allowedUserIds)
       ) {
         return;
+      }
+      if (eventId) {
+        const claim = claimProcessedEvent(opts.db, eventId, eventType);
+        if (claim.duplicate) return;
       }
       if (opts.onCardAction) {
         await opts.onCardAction(action, eventId);
@@ -179,6 +179,10 @@ export function startEventDaemon(opts: EventDaemonOptions): EventDaemonHandle {
       !isAllowed(msg.senderOpenId, opts.allowedUserIds)
     ) {
       return;
+    }
+    if (eventId) {
+      const claim = claimProcessedEvent(opts.db, eventId, eventType);
+      if (claim.duplicate) return;
     }
     if (opts.onUserMessage) {
       await opts.onUserMessage(msg, eventId);
