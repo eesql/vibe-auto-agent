@@ -1,0 +1,82 @@
+{
+  "cli_version": "1.0.100",
+  "recorded_at": "2026-12-13T21:57:00+08:00",
+  "note": "Redacted runtime fixtures probed from local lark-cli v1.0.100. All IDs/tokens anonymized.",
+  "apps_success_envelope": {
+    "command": "lark-cli apps +list --page-size 1 --as user --json",
+    "exit_code": 0,
+    "stdout": {
+      "ok": true,
+      "identity": "user",
+      "data": {
+        "has_more": true,
+        "items": [
+          {
+            "app_id": "app_redacted001",
+            "app_type": "full_stack",
+            "is_published": true,
+            "name": "示例项目管理系统",
+            "online_url": "https://example.feishuapp.com/app/app_redacted001",
+            "status": "enabled"
+          }
+        ],
+        "page_token": "REDACTED_PAGE_TOKEN"
+      }
+    }
+  },
+  "apps_failure_envelope_contract": {
+    "exit_code": 1,
+    "stdout": {
+      "ok": false,
+      "error": {
+        "type": "permission_denied",
+        "subtype": "missing_scope",
+        "message": "denied",
+        "hint": "human-readable hint (NEVER auto-execute)"
+      }
+    }
+  },
+  "apps_exit_10_confirmation_contract": {
+    "exit_code": 10,
+    "stdout": {
+      "ok": false,
+      "error": {
+        "type": "confirmation_required",
+        "message": "confirm high-risk operation",
+        "hint": "pass --yes (NEVER auto-retry)"
+      }
+    }
+  },
+  "auth_status_envelope": {
+    "command": "lark-cli auth status --json",
+    "note": "Does NOT accept --as; does NOT wrap in top-level ok/data.",
+    "exit_code": 0,
+    "stdout": {
+      "appId": "cli_redacted",
+      "brand": "feishu",
+      "credentialSource": "local",
+      "defaultAs": "auto",
+      "dpopMode": "preferred",
+      "identities": {
+        "bot": {
+          "status": "ready",
+          "available": true,
+          "message": "Bot identity: ready"
+        },
+        "user": {
+          "status": "ready",
+          "available": true,
+          "message": "User identity: ready",
+          "openId": "ou_redacted",
+          "userName": "REDACTED",
+          "tokenStatus": "valid",
+          "scope": "spark:app:read spark:app:write offline_access",
+          "expiresAt": "2026-12-13T22:39:28+08:00",
+          "refreshExpiresAt": "2026-12-20T20:39:28+08:00"
+        }
+      },
+      "identity": "user",
+      "tokenType": "Bearer"
+    }
+  }
+}
