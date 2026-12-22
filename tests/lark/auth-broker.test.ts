@@ -10,7 +10,7 @@ import {
 
 const fixtures = JSON.parse(
   readFileSync(
-    new URL("../../docs/research/_raw/lark-cli-v1.0.100-envelopes.json", import.meta.url),
+    new URL("../fixtures/lark-cli-v1.0.100-envelopes.json", import.meta.url),
     "utf8",
   ),
 );
