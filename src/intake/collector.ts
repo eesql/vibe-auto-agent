@@ -19,6 +19,13 @@ export type CollectCliRunner = (
   opts: { identity: "user" | "bot" },
 ) => Promise<unknown>;
 
+export interface ImResourceRequest {
+  messageId: string;
+  fileKey: string;
+  type: "image" | "file";
+  fileName?: string;
+}
+
 export interface CollectRequest {
   taskId: string;
   runsDir: string;
@@ -27,6 +34,28 @@ export interface CollectRequest {
   imMessageIds?: string[];
   driveFileTokens?: string[];
   vcNoteIds?: string[];
+  imResources?: ImResourceRequest[];
+  maxResourceBytes?: number;
+}
+
+const DEFAULT_MAX_RESOURCE_BYTES = 10 * 1024 * 1024;
+
+function sanitizeResourceFileName(raw: string): string {
+  if (
+    !raw ||
+    raw.includes("\0") ||
+    raw.includes("/") ||
+    raw.includes("\\") ||
+    raw.includes("..") ||
+    path.isAbsolute(raw)
+  ) {
+    throw new Error(`Invalid resource filename: "${raw}"`);
+  }
+  const base = path.basename(raw).trim();
+  if (!base || base === "." || base === "..") {
+    throw new Error(`Invalid resource filename: "${raw}"`);
+  }
+  return base;
 }
 
 export interface CollectInputsOptions {
@@ -273,6 +302,61 @@ export async function collectInputs(
   await fs.mkdir(inputsDir, { recursive: true });
 
   const artifactPaths: string[] = [];
+  const maxResourceBytes = req.maxResourceBytes ?? DEFAULT_MAX_RESOURCE_BYTES;
+  if (req.imResources && req.imResources.length > 0) {
+    const attachmentsDir = path.resolve(inputsDir, "attachments");
+    await fs.mkdir(attachmentsDir, { recursive: true });
+    for (const res of req.imResources) {
+      const fallbackExt = res.type === "image" ? "png" : "bin";
+      const safeName = sanitizeResourceFileName(
+        res.fileName ?? `${res.fileKey}.${fallbackExt}`,
+      );
+      const outputPath = path.resolve(attachmentsDir, safeName);
+      if (!outputPath.startsWith(attachmentsDir + path.sep)) {
+        throw new Error(`Invalid resource filename: "${safeName}"`);
+      }
+
+      const payload = await runCli(
+        [
+          "im",
+          "+messages-resources-download",
+          "--message-id",
+          res.messageId,
+          "--file-key",
+          res.fileKey,
+          "--type",
+          res.type,
+          "--output",
+          outputPath,
+        ],
+        { identity: "bot" },
+      );
+
+      const fileStat = await fs.stat(outputPath);
+      if (fileStat.size > maxResourceBytes) {
+        await fs.rm(outputPath, { force: true });
+        throw new Error(
+          `Downloaded resource "${safeName}" exceeds max size (${fileStat.size} > ${maxResourceBytes} bytes)`,
+        );
+      }
+
+      artifactPaths.push(outputPath);
+      entries.push({
+        kind: `im_${res.type}`,
+        id: res.fileKey,
+        sourceLabel: `im_resource:${res.messageId}:${res.fileKey}`,
+        payload: {
+          messageId: res.messageId,
+          fileKey: res.fileKey,
+          type: res.type,
+          savedPath: outputPath,
+          sizeBytes: fileStat.size,
+          cli: payload,
+        },
+      });
+    }
+  }
+
   const bundlePath = path.join(inputsDir, "bundle.json");
   const persistedBundle = {
     taskId: req.taskId,
