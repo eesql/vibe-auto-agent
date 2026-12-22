@@ -75,6 +75,12 @@ CREATE TABLE IF NOT EXISTS base_outbox (
   last_error TEXT,
   updated_at_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS processed_events (
+  event_id TEXT PRIMARY KEY,
+  event_type TEXT NOT NULL,
+  received_at_ms INTEGER NOT NULL
+);
 `;
 
 /**
