@@ -1,3 +1,7 @@
+import { redactSecrets } from "../security/secret-redactor.js";
+import type { CanaryReport } from "../spark/canary-watch.js";
+import { HONEST_ROLLBACK_SCOPE_LABEL } from "../spark/rollback.js";
+
 export type HitlCardKind =
   | "G1"
   | "G2"
@@ -181,6 +185,79 @@ export function buildHitlCard(
       title: {
         tag: "plain_text",
         content: `[${payload.taskId}] ${meta.label}`,
+      },
+    },
+    elements,
+    summaryText,
+  };
+}
+
+export interface CanaryAlertCardParams {
+  taskId: string;
+  appId: string;
+  appName: string;
+  failedReleaseId: string;
+  lastGoodReleaseId: string;
+  lastGoodCommitId: string;
+  intentHash: string;
+  issuedAtMs: number;
+  report: CanaryReport;
+}
+
+/**
+ * Builds an Eric-only Canary alert card with honest rollback scope labeling
+ * and a 30-minute TTL forward-revert approval button bound to `intentHash`.
+ */
+export function buildCanaryAlertCard(
+  params: CanaryAlertCardParams,
+): FeishuCardJson {
+  const rawSummary = `T+${params.report.windowMinutes}m 巡检异常（${params.report.breachedThresholds.join(", ")}）。故障版 ${params.failedReleaseId}，建议前滚回滚至 ${params.lastGoodReleaseId}（${params.lastGoodCommitId}）。`;
+  const summaryText = truncateSummary(redactSecrets(rawSummary), MAX_SUMMARY_WORDS);
+
+  const elements: Array<Record<string, unknown>> = [
+    {
+      tag: "markdown",
+      content: `**应用**: ${params.appName} (\`${params.appId}\`)\n**摘要**: ${summaryText}`,
+    },
+    {
+      tag: "note",
+      elements: [
+        {
+          tag: "plain_text",
+          content: `回滚边界（仅 Eric 可点，30 分钟有效）：${HONEST_ROLLBACK_SCOPE_LABEL.note}`,
+        },
+      ],
+    },
+    {
+      tag: "action",
+      actions: [
+        {
+          tag: "button",
+          text: { tag: "plain_text", content: "确认执行前滚回滚" },
+          type: "danger",
+          value: {
+            taskId: params.taskId,
+            appId: params.appId,
+            gate: "G4",
+            action: "rollback_approve",
+            failedReleaseId: params.failedReleaseId,
+            lastGoodReleaseId: params.lastGoodReleaseId,
+            lastGoodCommitId: params.lastGoodCommitId,
+            intentHash: params.intentHash,
+            cardIssuedAtMs: params.issuedAtMs,
+          },
+        },
+      ],
+    },
+  ];
+
+  return {
+    config: { wide_screen_mode: true },
+    header: {
+      template: "red",
+      title: {
+        tag: "plain_text",
+        content: `[${params.taskId}] Canary 巡检告警 (Eric)`,
       },
     },
     elements,
