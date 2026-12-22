@@ -293,4 +293,56 @@ describe("HarnessAdapter Router (Q3 Option A)", () => {
     expect(report.approved).toBe(false);
     expect(report.findings).toEqual(["Missing error handling in handler"]);
   });
+
+  it("drops unsupported --fresh flag on CodexAdapter for codex v0.177.3+ compatibility", async () => {
+    const spawnFn = vi
+      .fn<SpawnFn>()
+      .mockResolvedValue({ exitCode: 0, stdout: '{"approved":true,"findings":[],"summary":"ok"}', stderr: "" });
+    const cdx = new CodexAdapter({ spawnFn });
+
+    await cdx.runPhase({
+      phase: "review",
+      workspaceDir: "/tmp/app",
+      specPath: "docs/superpowers/specs/demo.md",
+      allowedToolsProfile: "read_only",
+      maxWallClockSec: 120,
+      freshContext: true,
+    });
+
+    const args = spawnFn.mock.calls[0][1];
+    expect(args.slice(0, 3)).toEqual(["exec", "--sandbox", "read-only"]);
+    expect(args).not.toContain("--fresh");
+  });
+
+  it("supports REVIEW_MODE=isolated_subagent with read_only + freshContext while rejecting non-subagent harness", () => {
+    const cfg = loadConfig({
+      ERIC_OPEN_ID: "ou_test_eric",
+      REVIEW_MODE: "isolated_subagent",
+    });
+    expect(cfg.reviewMode).toBe("isolated_subagent");
+
+    const agy = new AntigravityAdapter({ spawnFn: vi.fn() });
+    const cdx = new CodexAdapter({ spawnFn: vi.fn() });
+    const onlyAgy = new Map<string, HarnessAdapter>([["antigravity", agy]]);
+    const onlyCdx = new Map<string, HarnessAdapter>([["codex", cdx]]);
+
+    const isolated = selectHarnessForPhase("review", "antigravity", onlyAgy, {
+      reviewMode: "isolated_subagent",
+    });
+    expect(isolated.adapter.id).toBe("antigravity");
+    expect(isolated.enforcedProfile).toBe("read_only");
+    expect(isolated.freshContext).toBe(true);
+
+    expect(() =>
+      selectHarnessForPhase("review", "codex", onlyCdx, {
+        reviewMode: "isolated_subagent",
+      }),
+    ).toThrow(/subagent/i);
+
+    expect(() =>
+      selectHarnessForPhase("review", "antigravity", onlyAgy, {
+        reviewMode: "cross_harness",
+      }),
+    ).toThrow(/same-harness fallback/i);
+  });
 });
