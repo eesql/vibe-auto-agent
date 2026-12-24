@@ -1,0 +1,19 @@
+{
+  "defaultProject": "vibe-auto-agent",
+  "chatBindings": {
+    "oc_example_group_chat": "vibe-auto-agent"
+  },
+  "projects": {
+    "vibe-auto-agent": {
+      "name": "Vibe Auto Agent",
+      "repoDir": "/Users/murk/Code/gemini-workspace/vibe-auto-agent",
+      "specOutputDir": "docs/superpowers/specs",
+      "executionTarget": "local"
+    },
+    "cloud-demo": {
+      "name": "Cloud Remote Repo",
+      "executionTarget": "remote",
+      "remoteProjectId": "my-remote-project"
+    }
+  }
+}
