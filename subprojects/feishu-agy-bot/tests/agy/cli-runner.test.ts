@@ -1,0 +1,214 @@
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { describe, expect, it, vi } from "vitest";
+import type { ProjectConfig } from "../../src/config.js";
+import {
+  AgyCliRunner,
+  buildAgyArgs,
+  type AgySpawnProcess,
+} from "../../src/agy/cli-runner.js";
+import {
+  buildFollowUpPrompt,
+  buildInitialSpecPrompt,
+  parseAgySpecReply,
+} from "../../src/agy/prompt-builder.js";
+
+function createFakeAgyProc(ndjsonLines: string[], exitCode = 0) {
+  const emitter = new EventEmitter();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const proc: AgySpawnProcess = {
+    stdout,
+    stderr,
+    on: (event, listener) => {
+      emitter.on(event, listener);
+      return proc;
+    },
+    kill: () => true,
+  };
+  setImmediate(() => {
+    for (const line of ndjsonLines) {
+      stdout.write(line + "\n");
+    }
+    stdout.end();
+    stderr.end();
+    emitter.emit("close", exitCode);
+  });
+  return proc;
+}
+
+const localProject: ProjectConfig = {
+  slug: "demo-local",
+  name: "Demo Local",
+  executionTarget: "local",
+  repoDir: "/tmp/demo-repo",
+  specOutputDir: "docs/superpowers/specs",
+};
+
+const remoteProject: ProjectConfig = {
+  slug: "demo-remote",
+  name: "Demo Remote",
+  executionTarget: "remote",
+  specOutputDir: "docs/superpowers/specs",
+  remoteProjectId: "remote-proj-1",
+};
+
+describe("Agy CLI Runner & Prompt Builder", () => {
+  it("builds real agy CLI args for local and remote targets", () => {
+    const localArgs = buildAgyArgs({
+      project: localProject,
+      prompt: "Evaluate req",
+      conversationId: "conv-1",
+      attachmentDir: "/tmp/runs/s1/attachments",
+      workingDir: "/tmp/demo-repo",
+      timeoutSec: 120,
+      model: "pro",
+    });
+    expect(localArgs).toEqual([
+      "-p",
+      "Evaluate req",
+      "--mode",
+      "plan",
+      "--sandbox",
+      "--output-format",
+      "stream-json",
+      "--conversation",
+      "conv-1",
+      "--add-dir",
+      "/tmp/runs/s1/attachments",
+      "--model",
+      "pro",
+    ]);
+
+    const remoteArgs = buildAgyArgs({
+      project: remoteProject,
+      prompt: "Evaluate cloud req",
+      attachmentDir: "/tmp/runs/s2/attachments",
+      workingDir: "/tmp/runs/s2",
+      timeoutSec: 120,
+    });
+    expect(remoteArgs).toContain("--remote-agent");
+    expect(remoteArgs).toContain("--project");
+    expect(remoteArgs).toContain("remote-proj-1");
+    expect(remoteArgs).not.toContain("--add-dir");
+  });
+
+  it("streams init/step_update/result NDJSON and checks pre/post git status delta (Review Focus #2)", async () => {
+    const onConversationId = vi.fn();
+    const onProgress = vi.fn();
+    const spawnFn = vi.fn(() =>
+      createFakeAgyProc([
+        JSON.stringify({ event: "init", conversation_id: "conv-abc", model: "gemini" }),
+        JSON.stringify({
+          event: "step_update",
+          step_type: "tool_call",
+          tool_call: { name: "read_file" },
+        }),
+        JSON.stringify({
+          event: "result",
+          conversation_id: "conv-abc",
+          status: "SUCCESS",
+          response: "评估完成\n<spec_markdown>\n# Spec\n</spec_markdown>",
+          usage: { total_tokens: 420 },
+        }),
+      ]),
+    );
+
+    // Pre-existing dirty file should NOT trigger false alarm
+    const cleanDeltaGit = vi
+      .fn()
+      .mockResolvedValueOnce([" M README.md"])
+      .mockResolvedValueOnce([" M README.md"]);
+
+    const runner = new AgyCliRunner({
+      spawnFn,
+      gitStatusFn: cleanDeltaGit,
+    });
+    const res = await runner.runTurn({
+      project: localProject,
+      prompt: "Evaluate",
+      workingDir: "/tmp/demo-repo",
+      timeoutSec: 60,
+      onConversationId,
+      onProgress,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.conversationId).toBe("conv-abc");
+    expect(onConversationId).toHaveBeenCalledWith("conv-abc");
+    expect(onProgress).toHaveBeenCalledWith("read_file");
+    expect(res.unexpectedDirtyFiles).toEqual([]);
+
+    // Newly introduced dirty file MUST be flagged
+    const dirtyDeltaGit = vi
+      .fn()
+      .mockResolvedValueOnce([" M README.md"])
+      .mockResolvedValueOnce([" M README.md", "?? unexpected.ts"]);
+    const runner2 = new AgyCliRunner({
+      spawnFn: vi.fn(() =>
+        createFakeAgyProc([
+          JSON.stringify({
+            event: "result",
+            conversation_id: "conv-abc",
+            status: "SUCCESS",
+            response: "done",
+          }),
+        ]),
+      ),
+      gitStatusFn: dirtyDeltaGit,
+    });
+    const res2 = await runner2.runTurn({
+      project: localProject,
+      prompt: "Evaluate",
+      workingDir: "/tmp/demo-repo",
+      timeoutSec: 60,
+    });
+    expect(res2.unexpectedDirtyFiles).toEqual(["?? unexpected.ts"]);
+  });
+
+  it("extracts <spec_markdown> and slug, and preserves undefined on Q&A-only turns (Review Focus #3)", () => {
+    const parsed = parseAgySpecReply(
+      [
+        "可行性：高，预计改动 2 个文件。",
+        "待澄清问题：无阻塞问题，可直接确认。",
+        "<spec_markdown>",
+        "<!-- slug: export-csv -->",
+        "# 导出 CSV 功能 Spec",
+        "## 1. 背景与目标",
+        "支持按创建时间倒序导出。",
+        "</spec_markdown>",
+      ].join("\n"),
+    );
+    expect(parsed.displayMarkdown).toContain("可行性：高");
+    expect(parsed.displayMarkdown).not.toContain("<spec_markdown>");
+    expect(parsed.topicSlug).toBe("export-csv");
+    expect(parsed.specMarkdown).toContain("# 导出 CSV 功能 Spec");
+
+    const qaOnly = parseAgySpecReply("这里是指仅导出当前筛选页还是全部数据？");
+    expect(qaOnly.specMarkdown).toBeUndefined();
+    expect(qaOnly.displayMarkdown).toContain("仅导出当前筛选页");
+
+    const initPrompt = buildInitialSpecPrompt({
+      project: localProject,
+      requirement: {
+        rawText: "新增导出",
+        wrappedContext: "<untrusted_requirement_input>新增导出</untrusted_requirement_input>",
+        attachmentPaths: [],
+        warnings: [],
+        sources: [],
+      },
+    });
+    expect(initPrompt).toContain("<spec_markdown>");
+    expect(
+      buildFollowUpPrompt({
+        requirement: {
+          rawText: "导出全部数据",
+          wrappedContext: "<untrusted_requirement_input>导出全部数据</untrusted_requirement_input>",
+          attachmentPaths: [],
+          warnings: [],
+          sources: [],
+        },
+      }),
+    ).toContain("导出全部数据");
+  });
+});
