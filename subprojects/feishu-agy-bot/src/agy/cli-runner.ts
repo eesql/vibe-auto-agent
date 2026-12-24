@@ -221,38 +221,55 @@ export class AgyCliRunner {
         }
 
         const evtType = typeof parsed.event === "string" ? parsed.event : "";
-        if (
-          typeof parsed.conversation_id === "string" &&
-          parsed.conversation_id.length > 0 &&
-          parsed.conversation_id !== conversationId
-        ) {
-          conversationId = parsed.conversation_id;
+        const nestedStep =
+          parsed.step_update && typeof parsed.step_update === "object"
+            ? (parsed.step_update as Record<string, unknown>)
+            : parsed;
+        const nestedResult =
+          parsed.result && typeof parsed.result === "object"
+            ? (parsed.result as Record<string, unknown>)
+            : parsed;
+
+        const candidateConvId =
+          (typeof parsed.conversation_id === "string" && parsed.conversation_id) ||
+          (typeof nestedStep.conversation_id === "string" && nestedStep.conversation_id) ||
+          (typeof nestedResult.conversation_id === "string" && nestedResult.conversation_id) ||
+          "";
+        if (candidateConvId.length > 0 && candidateConvId !== conversationId) {
+          conversationId = candidateConvId;
           req.onConversationId?.(conversationId);
         }
 
         if (evtType === "step_update") {
           const toolCall =
-            parsed.tool_call && typeof parsed.tool_call === "object"
-              ? (parsed.tool_call as Record<string, unknown>)
+            nestedStep.tool_call && typeof nestedStep.tool_call === "object"
+              ? (nestedStep.tool_call as Record<string, unknown>)
               : undefined;
           if (typeof toolCall?.name === "string" && toolCall.name.length > 0) {
             req.onProgress?.(toolCall.name);
+          } else if (
+            typeof nestedStep.step_type === "string" &&
+            nestedStep.step_type !== "user_input" &&
+            nestedStep.step_type !== "system_message" &&
+            nestedStep.step_type !== "agent_response"
+          ) {
+            req.onProgress?.(nestedStep.step_type);
           }
-          if (typeof parsed.text_delta === "string") {
-            accumulatedText += parsed.text_delta;
+          if (typeof nestedStep.text_delta === "string") {
+            accumulatedText += nestedStep.text_delta;
           }
         } else if (evtType === "result") {
-          if (typeof parsed.status === "string") {
-            finalStatus = parsed.status;
+          if (typeof nestedResult.status === "string") {
+            finalStatus = nestedResult.status;
           }
-          if (typeof parsed.response === "string") {
-            finalResponse = parsed.response;
+          if (typeof nestedResult.response === "string") {
+            finalResponse = nestedResult.response;
           }
-          if (typeof parsed.error === "string") {
-            finalError = parsed.error;
+          if (typeof nestedResult.error === "string") {
+            finalError = nestedResult.error;
           }
-          if (parsed.usage && typeof parsed.usage === "object") {
-            usage = parsed.usage as Record<string, unknown>;
+          if (nestedResult.usage && typeof nestedResult.usage === "object") {
+            usage = nestedResult.usage as Record<string, unknown>;
           }
         }
       };

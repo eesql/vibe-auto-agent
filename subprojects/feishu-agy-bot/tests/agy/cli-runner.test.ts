@@ -166,6 +166,63 @@ describe("Agy CLI Runner & Prompt Builder", () => {
     expect(res2.unexpectedDirtyFiles).toEqual(["?? unexpected.ts"]);
   });
 
+  it("parses real agy CLI nested step_update and result NDJSON envelopes", async () => {
+    const onConversationId = vi.fn();
+    const onProgress = vi.fn();
+    const runner = new AgyCliRunner({
+      spawnFn: vi.fn(() =>
+        createFakeAgyProc([
+          JSON.stringify({
+            event: "init",
+            conversation_id: "bf155d02-real",
+            init: { cwd: "/tmp/demo-repo" },
+          }),
+          JSON.stringify({
+            event: "step_update",
+            step_update: {
+              conversation_id: "bf155d02-real",
+              step_type: "tool_call",
+              tool_call: { name: "view_file" },
+            },
+          }),
+          JSON.stringify({
+            event: "step_update",
+            step_update: {
+              conversation_id: "bf155d02-real",
+              step_type: "agent_response",
+              text_delta: "OK",
+            },
+          }),
+          JSON.stringify({
+            event: "result",
+            result: {
+              conversation_id: "bf155d02-real",
+              status: "SUCCESS",
+              response: "可行性高\n<spec_markdown>\n# Real Spec\n</spec_markdown>\n",
+              usage: { total_tokens: 25489 },
+            },
+          }),
+        ]),
+      ),
+      gitStatusFn: vi.fn().mockResolvedValue([]),
+    });
+
+    const res = await runner.runTurn({
+      project: localProject,
+      prompt: "Evaluate",
+      workingDir: "/tmp/demo-repo",
+      timeoutSec: 60,
+      onConversationId,
+      onProgress,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.conversationId).toBe("bf155d02-real");
+    expect(onProgress).toHaveBeenCalledWith("view_file");
+    expect(res.response).toContain("# Real Spec");
+    expect(res.usage).toEqual({ total_tokens: 25489 });
+  });
+
   it("extracts <spec_markdown> and slug, and preserves undefined on Q&A-only turns (Review Focus #3)", () => {
     const parsed = parseAgySpecReply(
       [
