@@ -371,4 +371,92 @@ describe("SessionService Orchestrator", () => {
     expect(h.editedTexts.some((e) => e.text.includes("Not authenticated"))).toBe(true);
     h.store.close();
   });
+
+  it("allows concurrent cross-session turns without head-of-line blocking, guards duplicate confirm_spec, preserves Phase2 handoff on card update failure, and replays initial prompt on Turn 1 retry", async () => {
+    let releaseA!: () => void;
+    let turnBCalledWhileABlocked = false;
+    let aFinished = false;
+    const h = createHarness({
+      agyRunTurn: async (req) => {
+        if (req.prompt.includes("需求A")) {
+          req.onConversationId?.("conv-A");
+          await new Promise<void>((r) => {
+            releaseA = r;
+          });
+          aFinished = true;
+          return {
+            ok: true,
+            conversationId: "conv-A",
+            response: "A完成\n<spec_markdown>\n# Spec A\n</spec_markdown>",
+            durationMs: 10,
+            unexpectedDirtyFiles: [],
+          };
+        }
+        if (req.prompt.includes("需求B")) {
+          turnBCalledWhileABlocked = !aFinished;
+          return {
+            ok: true,
+            conversationId: "conv-B",
+            response: "B完成\n<spec_markdown>\n# Spec B\n</spec_markdown>",
+            durationMs: 10,
+            unexpectedDirtyFiles: [],
+          };
+        }
+        if (req.prompt.includes("重试测试") && !req.prompt.includes("再试一次")) {
+          return {
+            ok: false,
+            response: "",
+            durationMs: 5,
+            unexpectedDirtyFiles: [],
+            error: "temp auth fail",
+          };
+        }
+        return {
+          ok: true,
+          conversationId: "conv-retry",
+          response: "重试成功\n<spec_markdown>\n# Spec Retry\n</spec_markdown>",
+          durationMs: 10,
+          unexpectedDirtyFiles: [],
+        };
+      },
+    });
+
+    // Cross-session concurrency: handleMessage returns without waiting for agy Turn A
+    await h.service.handleMessage(makeMsg({ messageId: "om_A", content: "需求A" }));
+    await h.service.handleMessage(makeMsg({ messageId: "om_B", content: "需求B" }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(turnBCalledWhileABlocked).toBe(true);
+    releaseA();
+    await h.service.drain();
+
+    // Turn 1 failure retry must use buildInitialSpecPrompt (contains <spec_markdown> instruction)
+    await h.service.handleMessage(makeMsg({ messageId: "om_retry_root", content: "重试测试" }));
+    await h.service.drain();
+    await h.service.handleMessage(
+      makeMsg({ messageId: "om_retry_2", rootId: "om_retry_root", content: "再试一次" }),
+    );
+    await h.service.drain();
+    const retryCall = h.agyCalls[h.agyCalls.length - 1];
+    expect(retryCall.prompt).toContain("<spec_markdown>");
+
+    // Card update failure must NOT skip Phase 2 handoff; second confirm_spec must be ignored
+    const sessB = h.store.findSessionByRootMessage("om_B")!;
+    (h.service as unknown as { transport: { updateCardByToken: ReturnType<typeof vi.fn> } }).transport.updateCardByToken.mockRejectedValueOnce(
+      new Error("card token expired"),
+    );
+    const confirmAction: ParsedCardAction = {
+      eventId: "ev_cf_1",
+      operatorId: "ou_eric",
+      chatId: "oc_p2p_eric",
+      messageId: sessB.activeCardMessageId!,
+      token: "tok_exp",
+      actionTag: "button",
+      actionValue: { sessionId: sessB.sessionId, action: "confirm_spec" },
+      raw: {},
+    };
+    await h.service.handleCardAction(confirmAction);
+    await h.service.handleCardAction({ ...confirmAction, eventId: "ev_cf_2" });
+    expect(h.handoffs).toHaveLength(1);
+    h.store.close();
+  });
 });

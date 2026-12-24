@@ -301,7 +301,7 @@ export function buildProjectSelectCard(opts: {
 
   return {
     schema: "2.0",
-    config: { wide_screen_mode: true },
+    config: { width_mode: "fill" },
     header: {
       template: "blue",
       title: { tag: "plain_text", content: "选择目标代码仓库开始 Spec 评估" },
@@ -316,7 +316,12 @@ export function buildProjectSelectCard(opts: {
           tag: "select_static",
           name: "project_select",
           placeholder: { tag: "plain_text", content: "请选择目标项目..." },
-          value: { sessionId: opts.sessionId, action: "select_project" },
+          behaviors: [
+            {
+              type: "callback",
+              value: { sessionId: opts.sessionId, action: "select_project" },
+            },
+          ],
           options,
         },
       ],
@@ -334,74 +339,104 @@ export function buildSpecReviewCard(opts: {
   warnings?: string[];
 }): FeishuCard20 {
   const targetLabel = opts.executionTarget === "remote" ? "云端 Remote Agent" : "本机/云主机 Local";
+  const cappedWarnings = (opts.warnings ?? [])
+    .slice(0, 5)
+    .map((w) => truncateUtf8Bytes(w, 280).text);
+  const moreWarningsNote =
+    opts.warnings && opts.warnings.length > 5
+      ? `\n> - ...另有 ${opts.warnings.length - 5} 条提示已省略`
+      : "";
   const warningsBlock =
-    opts.warnings && opts.warnings.length > 0
-      ? `\n\n> ⚠️ **注意事项**：\n${opts.warnings.map((w) => `> - ${w}`).join("\n")}`
+    cappedWarnings.length > 0
+      ? `\n\n> ⚠️ **注意事项**：\n${cappedWarnings.map((w) => `> - ${w}`).join("\n")}${moreWarningsNote}`
       : "";
 
-  const truncatedSummary = truncateUtf8Bytes(opts.summaryMarkdown, 5_000);
-  const truncatedSpec = truncateUtf8Bytes(opts.specMarkdown, CARD_PREVIEW_MAX_BYTES);
-  const specSection = opts.specMarkdown.trim()
-    ? `\n\n---\n**最新 Spec 草案预览**：\n${truncatedSpec.text}${
-        truncatedSpec.truncated
-          ? "\n\n> *(内容较长已截断预览，点击下方「确认锁定 Spec」后将写入完整版 Markdown 文件)*"
-          : ""
-      }`
-    : "";
-
+  const truncatedSummary = truncateUtf8Bytes(opts.summaryMarkdown, 4_000);
   const convHint = opts.agyConversationId
     ? `\n\n会话 ID：\`${opts.agyConversationId}\`（直接在本话题回复可继续修订；\`//\` 开头视为旁白忽略）`
     : "\n\n直接在本话题回复可继续修订；`//` 开头视为旁白忽略。";
 
-  return {
-    schema: "2.0",
-    config: { wide_screen_mode: true },
-    header: {
-      template: "indigo",
-      title: {
-        tag: "plain_text",
-        content: `[Spec 评估] ${opts.projectName} · ${targetLabel}`,
+  const makeCard = (specByteBudget: number): FeishuCard20 => {
+    const truncatedSpec = truncateUtf8Bytes(opts.specMarkdown, specByteBudget);
+    const specSection = opts.specMarkdown.trim()
+      ? `\n\n---\n**最新 Spec 草案预览**：\n${truncatedSpec.text}${
+          truncatedSpec.truncated
+            ? "\n\n> *(内容较长已截断预览，点击下方「确认锁定 Spec」后将写入完整版 Markdown 文件)*"
+            : ""
+        }`
+      : "";
+
+    return {
+      schema: "2.0",
+      config: { width_mode: "fill" },
+      header: {
+        template: "indigo",
+        title: {
+          tag: "plain_text",
+          content: `[Spec 评估] ${opts.projectName} · ${targetLabel}`,
+        },
       },
-    },
-    body: {
-      elements: [
-        {
-          tag: "markdown",
-          content: `${truncatedSummary.text}${warningsBlock}${specSection}${convHint}`,
-        },
-        {
-          tag: "column_set",
-          flex_mode: "none",
-          columns: [
-            {
-              tag: "column",
-              width: "auto",
-              elements: [
-                {
-                  tag: "button",
-                  type: "primary",
-                  text: { tag: "plain_text", content: "✅ 确认锁定 Spec" },
-                  value: { sessionId: opts.sessionId, action: "confirm_spec" },
-                },
-              ],
-            },
-            {
-              tag: "column",
-              width: "auto",
-              elements: [
-                {
-                  tag: "button",
-                  type: "default",
-                  text: { tag: "plain_text", content: "🗑️ 关闭会话" },
-                  value: { sessionId: opts.sessionId, action: "close_session" },
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    },
+      body: {
+        elements: [
+          {
+            tag: "markdown",
+            content: `${truncatedSummary.text}${warningsBlock}${specSection}${convHint}`,
+          },
+          {
+            tag: "column_set",
+            flex_mode: "none",
+            columns: [
+              {
+                tag: "column",
+                width: "auto",
+                elements: [
+                  {
+                    tag: "button",
+                    type: "primary",
+                    text: { tag: "plain_text", content: "✅ 确认锁定 Spec" },
+                    behaviors: [
+                      {
+                        type: "callback",
+                        value: { sessionId: opts.sessionId, action: "confirm_spec" },
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                tag: "column",
+                width: "auto",
+                elements: [
+                  {
+                    tag: "button",
+                    type: "default",
+                    text: { tag: "plain_text", content: "🗑️ 关闭会话" },
+                    behaviors: [
+                      {
+                        type: "callback",
+                        value: { sessionId: opts.sessionId, action: "close_session" },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    };
   };
+
+  let budget = CARD_PREVIEW_MAX_BYTES;
+  let card = makeCard(budget);
+  while (
+    Buffer.byteLength(JSON.stringify(card), "utf8") >= 26_000 &&
+    budget > 1_000
+  ) {
+    budget = Math.floor(budget * 0.6);
+    card = makeCard(budget);
+  }
+  return card;
 }
 
 export function buildLockedSpecCard(opts: {
@@ -417,7 +452,7 @@ export function buildLockedSpecCard(opts: {
     : "";
   return {
     schema: "2.0",
-    config: { wide_screen_mode: true },
+    config: { width_mode: "fill" },
     header: {
       template: "green",
       title: { tag: "plain_text", content: `✅ Spec 已锁定 · ${opts.projectName}` },
@@ -445,7 +480,7 @@ export function buildClosedSessionCard(opts: {
 }): FeishuCard20 {
   return {
     schema: "2.0",
-    config: { wide_screen_mode: true },
+    config: { width_mode: "fill" },
     header: {
       template: "grey",
       title: { tag: "plain_text", content: `🗑️ 会话已关闭 · ${opts.projectName}` },

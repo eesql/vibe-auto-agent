@@ -192,4 +192,33 @@ describe("Multi-Source Requirement Normalizer", () => {
     expect(res.wrappedContext).toContain("https://demo.feishu.cn/docx/doccnXYZ123");
     expect(res.warnings.some((w) => w.includes("doccnXYZ123") || w.includes("user"))).toBe(true);
   });
+
+  it("ignores non-Feishu /docs/ URLs and strips trailing CJK punctuation from Feishu URLs", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "feishu-norm-"));
+    tempDirs.push(dir);
+    const seenArgs: string[][] = [];
+    const execFn = vi.fn<CliExecFn>().mockImplementation(async (_bin, args) => {
+      seenArgs.push(args);
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ ok: true, data: "# Doc Body" }),
+        stderr: "",
+      };
+    });
+    const transport = new FeishuTransport({ execFn });
+    const res = await normalizeIncomingMessage({
+      message: makeMessage({
+        messageId: "om_url_1",
+        content:
+          "参考外部文档 https://react.dev/docs/hooks 以及飞书文档 https://demo.feishu.cn/docx/doccnClean99，请评估。",
+      }),
+      sessionId: "sess_url",
+      runsDir: dir,
+      transport,
+      includeQuotedParent: false,
+    });
+    expect(seenArgs).toHaveLength(1);
+    expect(seenArgs[0]).toContain("https://demo.feishu.cn/docx/doccnClean99");
+    expect(res.warnings).toEqual([]);
+  });
 });

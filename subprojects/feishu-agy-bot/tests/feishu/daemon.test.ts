@@ -72,6 +72,18 @@ describe("Feishu Flat Event Parser & Dual Daemon", () => {
     expect(msg.mentions).toHaveLength(1);
   });
 
+  it("fails closed on unknown chat_type and treats sender_type='app' as bot", () => {
+    const unknownChat = parseImMessageEvent({
+      message_id: "om_unk",
+      chat_id: "oc_x",
+      sender_id: "ou_1",
+      sender_type: "app",
+      content: "hi",
+    });
+    expect(unknownChat.chatType).toBe("group");
+    expect(unknownChat.senderType).toBe("bot");
+  });
+
   it("parses lark-cli v1.0.100 flat card.action.trigger payload", () => {
     const action = parseCardActionEvent({
       type: "card.action.trigger",

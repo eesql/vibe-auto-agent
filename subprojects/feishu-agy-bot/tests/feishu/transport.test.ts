@@ -155,4 +155,44 @@ describe("Feishu Transport & Card 2.0 Builders", () => {
     expect(closedCard.schema).toBe("2.0");
     expect(JSON.stringify(closedCard)).toContain("已关闭");
   });
+
+  it("enforces strict Card JSON 2.0 schema (width_mode, behaviors callback) and serialized <26KB cap with huge warnings and quotes", () => {
+    const selectCard = buildProjectSelectCard({
+      sessionId: "sess-schema",
+      projects: [
+        {
+          slug: "app-a",
+          name: "App A",
+          executionTarget: "local",
+          repoDir: "/tmp/a",
+          specOutputDir: "docs/superpowers/specs",
+        },
+      ],
+      previewText: "需求",
+    });
+    const selectJson = JSON.stringify(selectCard);
+    expect(selectJson).not.toContain("wide_screen_mode");
+    expect(selectCard.config?.width_mode).toBe("fill");
+    const selectEl = selectCard.body.elements.find((e) => e.tag === "select_static") as Record<string, unknown>;
+    expect(selectEl.value).toBeUndefined();
+    expect(selectEl.behaviors).toEqual([
+      { type: "callback", value: { sessionId: "sess-schema", action: "select_project" } },
+    ]);
+
+    const noisySpec = '"\n\\'.repeat(4000);
+    const hugeWarnings = Array.from({ length: 20 }, (_, i) => `warning-${i}: ` + "x".repeat(1500));
+    const reviewCard = buildSpecReviewCard({
+      sessionId: "sess-schema",
+      projectName: "App A",
+      executionTarget: "local",
+      summaryMarkdown: "摘要",
+      specMarkdown: noisySpec,
+      warnings: hugeWarnings,
+    });
+    const reviewJson = JSON.stringify(reviewCard);
+    expect(reviewJson).not.toContain("wide_screen_mode");
+    expect(reviewCard.config?.width_mode).toBe("fill");
+    expect(reviewJson).toContain('"behaviors":[{"type":"callback"');
+    expect(Buffer.byteLength(reviewJson, "utf8")).toBeLessThan(26_000);
+  });
 });

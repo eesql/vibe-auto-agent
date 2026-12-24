@@ -111,9 +111,9 @@ export function parseImMessageEvent(
 
   const rawChatType =
     asNonEmptyString(raw.chat_type) ??
-    asNonEmptyString(message.chat_type) ??
-    "p2p";
-  const chatType: "p2p" | "group" = rawChatType === "group" ? "group" : "p2p";
+    asNonEmptyString(message.chat_type);
+  // Fail-closed: unknown/missing chat_type defaults to "group" (strictest gating)
+  const chatType: "p2p" | "group" = rawChatType === "p2p" ? "p2p" : "group";
 
   const senderId =
     asNonEmptyString(raw.sender_id) ??
@@ -122,9 +122,9 @@ export function parseImMessageEvent(
 
   const rawSenderType =
     asNonEmptyString(raw.sender_type) ??
-    asNonEmptyString(sender.sender_type) ??
-    "user";
-  const senderType: "user" | "bot" = rawSenderType === "bot" ? "bot" : "user";
+    asNonEmptyString(sender.sender_type);
+  // Treat any non-"user" sender (e.g. "bot", "app", unknown) as "bot" to prevent self-loops
+  const senderType: "user" | "bot" = rawSenderType === "user" ? "user" : "bot";
 
   const messageType =
     asNonEmptyString(raw.message_type) ??

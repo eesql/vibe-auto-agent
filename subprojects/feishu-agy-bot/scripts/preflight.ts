@@ -134,18 +134,18 @@ export async function runPreflight(
     }
   }
 
-  // 5. agy CLI availability & print/stream-json flags
+  // 5. agy CLI availability & print/stream-json flags (Go flag writes --help to stderr)
   const agyHelp = await runCmd(config.agyBin, ["--help"]);
+  const agyHelpText = `${agyHelp.stdout}\n${agyHelp.stderr}`;
   const hasRequiredFlags =
-    agyHelp.ok &&
-    agyHelp.stdout.includes("--output-format") &&
-    agyHelp.stdout.includes("--conversation");
+    agyHelpText.includes("--output-format") &&
+    agyHelpText.includes("--conversation");
   checks.push({
     name: "agy_cli_bin",
     status: hasRequiredFlags ? "pass" : "fail",
     detail: hasRequiredFlags
-      ? `${config.agyBin} available (supports --output-format, --conversation, --remote-agent=${agyHelp.stdout.includes("--remote-agent")})`
-      : `Cannot verify ${config.agyBin} CLI flags: ${agyHelp.stderr || "missing expected flags"}`,
+      ? `${config.agyBin} available (supports --output-format, --conversation, --remote-agent=${agyHelpText.includes("--remote-agent")})`
+      : `Cannot verify ${config.agyBin} CLI flags: ${agyHelpText.trim() || "missing expected flags"}`,
   });
 
   const ok = checks.every((c) => c.status !== "fail");

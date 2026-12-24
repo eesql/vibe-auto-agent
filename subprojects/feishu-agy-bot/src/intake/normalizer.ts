@@ -114,15 +114,35 @@ interface ExtractedFeishuUrl {
   token: string;
 }
 
-const URL_EXTRACT_REGEX = /https?:\/\/[^\s<>")]+/g;
+const URL_EXTRACT_REGEX = /https?:\/\/[A-Za-z0-9\-._~:/?#@!$&'()*+,;=%]+/g;
+const TRAILING_PUNCTUATION_REGEX = /[.,;:!?)]+$/;
+const FEISHU_HOST_SUFFIXES = [
+  "feishu.cn",
+  "larksuite.com",
+  "larkoffice.com",
+  "feishu.net",
+  "doubao.com",
+] as const;
+
+function isFeishuHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return FEISHU_HOST_SUFFIXES.some(
+    (suffix) => lower === suffix || lower.endsWith(`.${suffix}`),
+  );
+}
 
 function classifyFeishuUrl(rawUrl: string): ExtractedFeishuUrl | undefined {
-  let pathname: string;
+  const cleanedUrl = rawUrl.replace(TRAILING_PUNCTUATION_REGEX, "");
+  let parsed: URL;
   try {
-    pathname = new URL(rawUrl).pathname;
+    parsed = new URL(cleanedUrl);
   } catch {
     return undefined;
   }
+  if (!isFeishuHostname(parsed.hostname)) {
+    return undefined;
+  }
+  const pathname = parsed.pathname;
   const patterns: Array<{ kind: FeishuUrlKind; re: RegExp }> = [
     { kind: "doc", re: /(?:^|\/)(?:docx|wiki|docs)\/([^/?#]+)/i },
     { kind: "minutes", re: /(?:^|\/)minutes\/([^/?#]+)/i },
@@ -132,7 +152,7 @@ function classifyFeishuUrl(rawUrl: string): ExtractedFeishuUrl | undefined {
   for (const { kind, re } of patterns) {
     const match = pathname.match(re);
     if (match?.[1]) {
-      return { url: rawUrl, kind, token: match[1] };
+      return { url: cleanedUrl, kind, token: match[1] };
     }
   }
   return undefined;

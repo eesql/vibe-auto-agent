@@ -53,6 +53,7 @@ export interface SessionServiceDeps {
   agyRunner: AgyCliRunner;
   phase2Port?: Phase2ExecutorPort;
   nowMs?: () => number;
+  onError?: (err: unknown) => void;
 }
 
 function formatDatePrefix(ms: number): string {
@@ -80,6 +81,7 @@ export class SessionService {
   private readonly agyRunner: AgyCliRunner;
   private readonly phase2Port: Phase2ExecutorPort;
   private readonly nowMs: () => number;
+  private readonly onError: (err: unknown) => void;
   private readonly semaphore: ConcurrencySemaphore;
   private readonly sessionQueues = new Map<string, Promise<void>>();
 
@@ -91,6 +93,11 @@ export class SessionService {
     this.agyRunner = deps.agyRunner;
     this.phase2Port = deps.phase2Port ?? new NoopPhase2Executor();
     this.nowMs = deps.nowMs ?? (() => Date.now());
+    this.onError =
+      deps.onError ??
+      ((err) => {
+        console.error("[feishu-agy-bot] session error:", err);
+      });
     this.semaphore = new ConcurrencySemaphore(deps.config.maxConcurrentAgyTurns);
   }
 
@@ -170,18 +177,20 @@ export class SessionService {
     return undefined;
   }
 
-  private enqueueForSession(sessionId: string, work: () => Promise<void>): Promise<void> {
+  private enqueueForSession(sessionId: string, work: () => Promise<void>): void {
     const prev = this.sessionQueues.get(sessionId) ?? Promise.resolve();
     const next = prev
       .catch(() => undefined)
       .then(work)
+      .catch((err) => {
+        this.onError(err);
+      })
       .finally(() => {
         if (this.sessionQueues.get(sessionId) === next) {
           this.sessionQueues.delete(sessionId);
         }
       });
     this.sessionQueues.set(sessionId, next);
-    return next;
   }
 
   async drain(): Promise<void> {
@@ -240,7 +249,7 @@ export class SessionService {
       nowMs: this.nowMs(),
     });
 
-    await this.enqueueForSession(session.sessionId, () =>
+    this.enqueueForSession(session.sessionId, () =>
       this.executeTurn(session.sessionId, msg, true),
     );
   }
@@ -277,9 +286,11 @@ export class SessionService {
       msg = { ...msg, content: rest };
     }
 
-    await this.enqueueForSession(session.sessionId, () =>
-      this.executeTurn(session.sessionId, msg, false),
-    );
+    this.enqueueForSession(session.sessionId, () => {
+      const latest = this.store.getSession(session.sessionId);
+      const isInitialRetry = !latest?.agyConversationId;
+      return this.executeTurn(session.sessionId, msg, isInitialRetry);
+    });
   }
 
   private async executeTurn(
@@ -419,6 +430,15 @@ export class SessionService {
       reviewCard,
     );
 
+    const currentBeforeWrite = this.store.getSession(sessionId);
+    if (
+      !currentBeforeWrite ||
+      currentBeforeWrite.status === "SPEC_CONFIRMED" ||
+      currentBeforeWrite.status === "CLOSED"
+    ) {
+      return;
+    }
+
     this.store.updateSession(sessionId, {
       agyConversationId: convId,
       latestSpecMarkdown: latestSpec || undefined,
@@ -489,7 +509,7 @@ export class SessionService {
         const initialMsg = JSON.parse(
           updated.pendingInitialMessageJson,
         ) as ParsedImMessage;
-        await this.enqueueForSession(sessionId, () =>
+        this.enqueueForSession(sessionId, () =>
           this.executeTurn(sessionId, initialMsg, true),
         );
       }
@@ -497,6 +517,9 @@ export class SessionService {
     }
 
     if (actionKind === "close_session") {
+      if (session.status === "SPEC_CONFIRMED" || session.status === "CLOSED") {
+        return;
+      }
       const projectName =
         (session.projectSlug && this.registry.projects[session.projectSlug]?.name) ||
         session.projectSlug ||
@@ -506,19 +529,24 @@ export class SessionService {
         updatedAtMs: this.nowMs(),
       });
       if (action.token) {
-        await this.transport.updateCardByToken(
-          action.token,
-          buildClosedSessionCard({
-            sessionId,
-            projectName,
-            closedByOpenId: action.operatorId,
-          }),
-        );
+        await this.transport
+          .updateCardByToken(
+            action.token,
+            buildClosedSessionCard({
+              sessionId,
+              projectName,
+              closedByOpenId: action.operatorId,
+            }),
+          )
+          .catch((err) => this.onError(err));
       }
       return;
     }
 
     if (actionKind === "confirm_spec") {
+      if (session.status !== "WAITING_FEEDBACK") {
+        return;
+      }
       if (!session.latestSpecMarkdown?.trim() || !session.projectSlug) {
         await this.transport.replyTextInThread(
           session.rootMessageId,
@@ -560,17 +588,27 @@ export class SessionService {
       });
 
       if (action.token) {
-        await this.transport.updateCardByToken(
-          action.token,
-          buildLockedSpecCard({
-            sessionId,
-            projectName: project.name,
-            specPath,
-            specSha256,
-            agyConversationId: session.agyConversationId,
-            confirmedByOpenId: action.operatorId,
-          }),
-        );
+        try {
+          await this.transport.updateCardByToken(
+            action.token,
+            buildLockedSpecCard({
+              sessionId,
+              projectName: project.name,
+              specPath,
+              specSha256,
+              agyConversationId: session.agyConversationId,
+              confirmedByOpenId: action.operatorId,
+            }),
+          );
+        } catch (err) {
+          this.onError(err);
+          await this.transport
+            .replyTextInThread(
+              session.rootMessageId,
+              `✅ Spec 已落盘锁定：\`${specPath}\`（卡片原地更新失败，请直接查阅路径）`,
+            )
+            .catch(() => undefined);
+        }
       }
 
       const handoff: SpecHandoffRecord = {

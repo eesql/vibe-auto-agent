@@ -188,14 +188,21 @@ function startSupervisedConsumer(opts: {
     }
     if (currentProc && !currentClosed) {
       currentProc.kill("SIGTERM");
+      let timedOut = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
         currentClosePromise,
         new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, opts.shutdownGraceMs);
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, opts.shutdownGraceMs);
         }),
       ]);
       if (timer) clearTimeout(timer);
+      if (timedOut && !currentClosed) {
+        currentProc.kill("SIGKILL");
+      }
     }
     await dispatchChain;
   };
