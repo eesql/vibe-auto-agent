@@ -1,0 +1,374 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgyCliRunner, AgyTurnRequest, AgyTurnResult } from "../../src/agy/cli-runner.js";
+import type { BotConfig, ProjectsRegistry } from "../../src/config.js";
+import { BotStore } from "../../src/db.js";
+import type { ParsedCardAction, ParsedImMessage } from "../../src/feishu/event-parser.js";
+import type { FeishuTransport } from "../../src/feishu/transport.js";
+import type { Phase2ExecutorPort, SpecHandoffRecord } from "../../src/orchestrator/phase2-port.js";
+import { SessionService } from "../../src/orchestrator/session-service.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0, tempDirs.length)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createHarness(opts: {
+  registry?: ProjectsRegistry;
+  configOverrides?: Partial<BotConfig>;
+  agyRunTurn?: (req: AgyTurnRequest) => Promise<AgyTurnResult>;
+} = {}) {
+  const rootDir = makeTempDir("feishu-sess-");
+  const repoDir = path.join(rootDir, "repo");
+  fs.mkdirSync(repoDir, { recursive: true });
+  const runsDir = path.join(rootDir, "runs");
+
+  const registry: ProjectsRegistry = opts.registry ?? {
+    defaultProject: "local-app",
+    chatBindings: {},
+    projects: {
+      "local-app": {
+        slug: "local-app",
+        name: "Local App",
+        executionTarget: "local",
+        repoDir,
+        specOutputDir: "docs/superpowers/specs",
+      },
+      "cloud-app": {
+        slug: "cloud-app",
+        name: "Cloud App",
+        executionTarget: "remote",
+        remoteProjectId: "remote-1",
+        specOutputDir: "docs/superpowers/specs",
+      },
+    },
+  };
+
+  const config: BotConfig = {
+    sqlitePath: ":memory:",
+    runsDir,
+    projectsConfigPath: "projects.json",
+    allowedChatIds: ["oc_allowed_group"],
+    allowedUserIds: ["ou_eric"],
+    groupRequireUserAllowlist: false,
+    botOpenId: "ou_bot",
+    agyBin: "agy",
+    larkBin: "lark-cli",
+    agyTurnTimeoutSec: 60,
+    maxConcurrentAgyTurns: 2,
+    progressEditIntervalMs: 10,
+    ...opts.configOverrides,
+  };
+
+  const store = new BotStore(":memory:");
+  let msgSeq = 0;
+  const sentTexts: Array<{ messageId: string; text: string }> = [];
+  const editedTexts: Array<{ messageId: string; text: string }> = [];
+  const sentCards: Array<{ messageId: string; card: unknown }> = [];
+  const updatedCards: Array<{ token: string; card: unknown }> = [];
+
+  const transport = {
+    replyTextInThread: vi.fn(async (messageId: string, text: string) => {
+      sentTexts.push({ messageId, text });
+      msgSeq += 1;
+      return { messageId: `om_bot_txt_${msgSeq}` };
+    }),
+    replyCardInThread: vi.fn(async (messageId: string, card: unknown) => {
+      sentCards.push({ messageId, card });
+      msgSeq += 1;
+      return { messageId: `om_bot_card_${msgSeq}` };
+    }),
+    editMessageText: vi.fn(async (messageId: string, text: string) => {
+      editedTexts.push({ messageId, text });
+    }),
+    updateCardByToken: vi.fn(async (token: string, card: unknown) => {
+      updatedCards.push({ token, card });
+    }),
+    fetchMessagesMget: vi.fn(async () => []),
+    fetchRawMessage: vi.fn(async () => ({})),
+    downloadResource: vi.fn(async () => ({ sizeBytes: 10 })),
+    runLark: vi.fn(async () => ({})),
+  } as unknown as FeishuTransport;
+
+  const agyCalls: AgyTurnRequest[] = [];
+  const agyRunner = {
+    runTurn: vi.fn(async (req: AgyTurnRequest) => {
+      agyCalls.push(req);
+      if (opts.agyRunTurn) {
+        return opts.agyRunTurn(req);
+      }
+      req.onConversationId?.("conv-001");
+      return {
+        ok: true,
+        conversationId: "conv-001",
+        response:
+          "可行性高\n<spec_markdown>\n<!-- slug: demo-feature -->\n# Demo Spec\n## 1. 背景与目标\n目标\n</spec_markdown>",
+        durationMs: 20,
+        unexpectedDirtyFiles: [],
+      };
+    }),
+  } as unknown as AgyCliRunner;
+
+  const handoffs: SpecHandoffRecord[] = [];
+  const phase2Port: Phase2ExecutorPort = {
+    onSpecConfirmed: vi.fn(async (rec) => {
+      handoffs.push(rec);
+    }),
+  };
+
+  const service = new SessionService({
+    config,
+    registry,
+    store,
+    transport,
+    agyRunner,
+    phase2Port,
+  });
+
+  return {
+    rootDir,
+    repoDir,
+    runsDir,
+    store,
+    service,
+    sentTexts,
+    editedTexts,
+    sentCards,
+    updatedCards,
+    agyCalls,
+    handoffs,
+  };
+}
+
+function makeMsg(overrides: Partial<ParsedImMessage>): ParsedImMessage {
+  return {
+    messageId: "om_1",
+    eventId: "ev_1",
+    chatId: "oc_p2p_eric",
+    chatType: "p2p",
+    senderId: "ou_eric",
+    senderType: "user",
+    messageType: "text",
+    content: "新增暗黑模式",
+    mentions: [],
+    raw: {},
+    ...overrides,
+  };
+}
+
+describe("SessionService Orchestrator", () => {
+  it("enforces tiered allowlist for P2P, group chats, and confirm_spec card lock", async () => {
+    const h = createHarness();
+
+    // 1. P2P from allowed user succeeds even though oc_p2p_eric is not in ALLOWED_CHAT_IDS
+    await h.service.handleMessage(makeMsg({ messageId: "om_p2p_1" }));
+    await h.service.drain();
+    expect(h.agyCalls).toHaveLength(1);
+    const sess = h.store.findSessionByRootMessage("om_p2p_1")!;
+    expect(sess.status).toBe("WAITING_FEEDBACK");
+
+    // 2. P2P from unlisted user is ignored
+    await h.service.handleMessage(
+      makeMsg({ messageId: "om_p2p_stranger", senderId: "ou_stranger" }),
+    );
+    await h.service.drain();
+    expect(h.agyCalls).toHaveLength(1);
+
+    // 3. Group message in unlisted group from allowed user is ignored
+    await h.service.handleMessage(
+      makeMsg({
+        messageId: "om_ext_grp",
+        chatId: "oc_external_group",
+        chatType: "group",
+        senderId: "ou_eric",
+        mentions: [{ id: "ou_bot", key: "@_user_1", name: "Bot" }],
+      }),
+    );
+    await h.service.drain();
+    expect(h.agyCalls).toHaveLength(1);
+
+    // 4. Allowed group without @Bot or /spec is ignored
+    await h.service.handleMessage(
+      makeMsg({
+        messageId: "om_grp_noise",
+        chatId: "oc_allowed_group",
+        chatType: "group",
+        senderId: "ou_colleague",
+        content: "今天中午吃什么",
+      }),
+    );
+    await h.service.drain();
+    expect(h.agyCalls).toHaveLength(1);
+
+    // 5. Unauthorized user clicking confirm_spec is blocked (writes no file)
+    const unauthAction: ParsedCardAction = {
+      eventId: "ev_c1",
+      operatorId: "ou_colleague",
+      chatId: "oc_p2p_eric",
+      messageId: sess.activeCardMessageId!,
+      token: "tok_unauth",
+      actionTag: "button",
+      actionValue: { sessionId: sess.sessionId, action: "confirm_spec" },
+      raw: {},
+    };
+    await h.service.handleCardAction(unauthAction);
+    expect(h.handoffs).toHaveLength(0);
+
+    // 6. Authorized user clicking confirm_spec writes spec file & emits Phase2 handoff
+    await h.service.handleCardAction({
+      ...unauthAction,
+      eventId: "ev_c2",
+      operatorId: "ou_eric",
+      token: "tok_ok",
+    });
+    expect(h.handoffs).toHaveLength(1);
+    expect(fs.existsSync(h.handoffs[0].specPath)).toBe(true);
+    expect(fs.existsSync(h.handoffs[0].archiveSpecPath)).toBe(true);
+    expect(h.handoffs[0].specPath).toContain("demo-feature");
+    expect(h.updatedCards).toHaveLength(1);
+    expect(h.store.getSession(sess.sessionId)?.status).toBe("SPEC_CONFIRMED");
+
+    h.store.close();
+  });
+
+  it("prompts project selector card when target project is ambiguous, then starts Turn 1 on select", async () => {
+    const h = createHarness({
+      registry: {
+        chatBindings: {},
+        projects: {
+          "app-a": {
+            slug: "app-a",
+            name: "App A",
+            executionTarget: "local",
+            repoDir: makeTempDir("repo-a-"),
+            specOutputDir: "docs/superpowers/specs",
+          },
+          "app-b": {
+            slug: "app-b",
+            name: "App B",
+            executionTarget: "remote",
+            remoteProjectId: "rem-b",
+            specOutputDir: "docs/superpowers/specs",
+          },
+        },
+      },
+    });
+
+    await h.service.handleMessage(makeMsg({ messageId: "om_amb_1", content: "加个导出" }));
+    await h.service.drain();
+    expect(h.agyCalls).toHaveLength(0);
+    const sess = h.store.findSessionByRootMessage("om_amb_1")!;
+    expect(sess.status).toBe("WAITING_PROJECT");
+    expect(JSON.stringify(h.sentCards[0].card)).toContain("select_static");
+
+    await h.service.handleCardAction({
+      eventId: "ev_sel_1",
+      operatorId: "ou_eric",
+      chatId: "oc_p2p_eric",
+      messageId: sess.activeCardMessageId!,
+      token: "tok_sel",
+      actionTag: "select_static",
+      actionValue: { sessionId: sess.sessionId, action: "select_project" },
+      option: "app-b",
+      raw: {},
+    });
+    await h.service.drain();
+    expect(h.agyCalls).toHaveLength(1);
+    expect(h.agyCalls[0].project.slug).toBe("app-b");
+    h.store.close();
+  });
+
+  it("serializes rapid-fire thread follow-ups so Turn 2 receives Turn 1 conversationId, ignores // comments, and preserves cached spec on Q&A turns (Review Focus #3 & #4)", async () => {
+    let releaseTurn1!: () => void;
+    let callCount = 0;
+    const h = createHarness({
+      agyRunTurn: async (req) => {
+        callCount += 1;
+        if (callCount === 1) {
+          req.onConversationId?.("conv-serial-99");
+          await new Promise<void>((r) => {
+            releaseTurn1 = r;
+          });
+          return {
+            ok: true,
+            conversationId: "conv-serial-99",
+            response: "初版评估\n<spec_markdown>\n# Cached Spec V1\n</spec_markdown>",
+            durationMs: 30,
+            unexpectedDirtyFiles: [],
+          };
+        }
+        return {
+          ok: true,
+          conversationId: req.conversationId,
+          response: "纯答疑：支持全量导出，无需改动原 Spec 结构。",
+          durationMs: 10,
+          unexpectedDirtyFiles: [],
+        };
+      },
+    });
+
+    const p1 = h.service.handleMessage(
+      makeMsg({ messageId: "om_ser_1", content: "#cloud-app 需要导出功能" }),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Fire follow-up while Turn 1 is still in flight + a // side comment
+    const p2 = h.service.handleMessage(
+      makeMsg({
+        messageId: "om_ser_comment",
+        rootId: "om_ser_1",
+        content: "// 这条是同事旁白",
+      }),
+    );
+    const p3 = h.service.handleMessage(
+      makeMsg({
+        messageId: "om_ser_2",
+        rootId: "om_ser_1",
+        content: "请问导出支持全量吗？",
+      }),
+    );
+
+    releaseTurn1();
+    await Promise.all([p1, p2, p3]);
+    await h.service.drain();
+
+    expect(h.agyCalls).toHaveLength(2);
+    expect(h.agyCalls[0].project.slug).toBe("cloud-app");
+    expect(h.agyCalls[1].conversationId).toBe("conv-serial-99");
+    // Cached Spec V1 preserved because Turn 2 was Q&A-only
+    expect(h.store.findSessionByRootMessage("om_ser_1")?.latestSpecMarkdown).toContain(
+      "# Cached Spec V1",
+    );
+    h.store.close();
+  });
+
+  it("reports agy auth/runtime failure in-thread without crashing (Review Focus #5)", async () => {
+    const h = createHarness({
+      agyRunTurn: async () => ({
+        ok: false,
+        response: "",
+        durationMs: 5,
+        unexpectedDirtyFiles: [],
+        error: "Not authenticated: run agy login first",
+      }),
+    });
+
+    await h.service.handleMessage(makeMsg({ messageId: "om_fail_1" }));
+    await h.service.drain();
+
+    expect(h.store.findSessionByRootMessage("om_fail_1")?.status).toBe("FAILED");
+    expect(h.editedTexts.some((e) => e.text.includes("Not authenticated"))).toBe(true);
+    h.store.close();
+  });
+});
