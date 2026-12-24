@@ -1,0 +1,462 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import path from "node:path";
+import type { ExecutionTarget, ProjectConfig } from "../config.js";
+
+export interface CliExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+export type CliExecFn = (
+  bin: string,
+  args: string[],
+  opts?: { cwd?: string },
+) => Promise<CliExecResult>;
+
+export interface FeishuCard20 {
+  schema: "2.0";
+  config?: Record<string, unknown>;
+  header: Record<string, unknown>;
+  body: {
+    elements: Array<Record<string, unknown>>;
+  };
+}
+
+export interface FeishuTransportOptions {
+  larkBin?: string;
+  execFn?: CliExecFn;
+  cwd?: string;
+}
+
+const DEFAULT_MAX_RESOURCE_BYTES = 10 * 1024 * 1024;
+const CARD_PREVIEW_MAX_BYTES = 14_000;
+
+const defaultExecFn: CliExecFn = (bin, args, opts) =>
+  new Promise((resolve) => {
+    execFile(
+      bin,
+      args,
+      {
+        cwd: opts?.cwd,
+        maxBuffer: 16 * 1024 * 1024,
+        env: {
+          ...process.env,
+          LARKSUITE_CLI_NO_UPDATE_NOTIFIER: "1",
+          LARKSUITE_CLI_NO_SKILLS_NOTIFIER: "1",
+        },
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const code =
+            typeof (err as { code?: unknown }).code === "number"
+              ? ((err as { code: number }).code)
+              : 1;
+          resolve({
+            exitCode: code,
+            stdout: String(stdout ?? ""),
+            stderr: String(stderr ?? err.message),
+          });
+          return;
+        }
+        resolve({
+          exitCode: 0,
+          stdout: String(stdout ?? ""),
+          stderr: String(stderr ?? ""),
+        });
+      },
+    );
+  });
+
+function truncateUtf8Bytes(input: string, maxBytes: number): {
+  text: string;
+  truncated: boolean;
+} {
+  if (Buffer.byteLength(input, "utf8") <= maxBytes) {
+    return { text: input, truncated: false };
+  }
+  const buf = Buffer.from(input, "utf8");
+  let end = maxBytes;
+  // Back up if we split a multi-byte UTF-8 continuation byte (10xxxxxx)
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return {
+    text: buf.subarray(0, end).toString("utf8"),
+    truncated: true,
+  };
+}
+
+export class FeishuTransport {
+  private readonly larkBin: string;
+  private readonly execFn: CliExecFn;
+  private readonly cwd?: string;
+
+  constructor(opts: FeishuTransportOptions = {}) {
+    this.larkBin = opts.larkBin ?? "lark-cli";
+    this.execFn = opts.execFn ?? defaultExecFn;
+    this.cwd = opts.cwd;
+  }
+
+  async runLark<T = Record<string, unknown>>(
+    args: string[],
+    identity: "bot" | "user",
+  ): Promise<T> {
+    const fullArgs = [...args, "--as", identity, "--json"];
+    const res = await this.execFn(this.larkBin, fullArgs, { cwd: this.cwd });
+
+    let parsed: Record<string, unknown> | undefined;
+    try {
+      const val = JSON.parse(res.stdout.trim()) as unknown;
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        parsed = val as Record<string, unknown>;
+      }
+    } catch {
+      parsed = undefined;
+    }
+
+    if (res.exitCode !== 0 || (parsed && parsed.ok === false)) {
+      const errObj =
+        parsed && parsed.error && typeof parsed.error === "object"
+          ? (parsed.error as Record<string, unknown>)
+          : undefined;
+      const errMsg =
+        (typeof errObj?.message === "string" && errObj.message) ||
+        res.stderr.trim() ||
+        res.stdout.trim() ||
+        `lark-cli exited with code ${res.exitCode}`;
+      throw new Error(`lark-cli failed (${args.slice(0, 2).join(" ")}): ${errMsg}`);
+    }
+
+    if (!parsed) {
+      throw new Error(
+        `lark-cli returned non-JSON output for ${args.slice(0, 2).join(" ")}`,
+      );
+    }
+
+    if (parsed.ok !== true) {
+      throw new Error(
+        `lark-cli response missing ok=true for ${args.slice(0, 2).join(" ")}`,
+      );
+    }
+
+    return (parsed.data ?? parsed) as T;
+  }
+
+  async replyTextInThread(
+    messageId: string,
+    text: string,
+  ): Promise<{ messageId: string }> {
+    const data = await this.runLark<{ message_id?: string }>(
+      [
+        "im",
+        "+messages-reply",
+        "--message-id",
+        messageId,
+        "--reply-in-thread",
+        "--text",
+        text,
+      ],
+      "bot",
+    );
+    return { messageId: data.message_id ?? "" };
+  }
+
+  async replyCardInThread(
+    messageId: string,
+    card: FeishuCard20,
+  ): Promise<{ messageId: string }> {
+    const data = await this.runLark<{ message_id?: string }>(
+      [
+        "im",
+        "+messages-reply",
+        "--message-id",
+        messageId,
+        "--reply-in-thread",
+        "--msg-type",
+        "interactive",
+        "--content",
+        JSON.stringify(card),
+      ],
+      "bot",
+    );
+    return { messageId: data.message_id ?? "" };
+  }
+
+  async editMessageText(messageId: string, text: string): Promise<void> {
+    if (!messageId) return;
+    await this.runLark(
+      ["im", "+messages-edit", "--message-id", messageId, "--text", text],
+      "bot",
+    );
+  }
+
+  async updateCardByToken(token: string, card: FeishuCard20): Promise<void> {
+    if (!token) {
+      throw new Error("updateCardByToken requires a non-empty callback token");
+    }
+    await this.runLark(
+      [
+        "api",
+        "POST",
+        "/open-apis/interactive/v1/card/update",
+        "--data",
+        JSON.stringify({ token, card }),
+      ],
+      "bot",
+    );
+  }
+
+  async fetchMessagesMget(
+    messageIds: string[],
+    identity: "bot" | "user" = "bot",
+  ): Promise<Array<Record<string, unknown>>> {
+    if (messageIds.length === 0) return [];
+    const data = await this.runLark<{
+      messages?: Array<Record<string, unknown>>;
+    }>(
+      [
+        "im",
+        "+messages-mget",
+        "--message-ids",
+        messageIds.join(","),
+        "--no-reactions",
+        "--format",
+        "json",
+      ],
+      identity,
+    );
+    return Array.isArray(data.messages) ? data.messages : [];
+  }
+
+  async fetchRawMessage(messageId: string): Promise<Record<string, unknown>> {
+    return this.runLark<Record<string, unknown>>(
+      ["api", "GET", `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`],
+      "bot",
+    );
+  }
+
+  async downloadResource(opts: {
+    messageId: string;
+    fileKey: string;
+    type: "image" | "file";
+    outputPath: string;
+    allowedBaseDir?: string;
+    maxBytes?: number;
+  }): Promise<{ sizeBytes: number }> {
+    const resolvedOut = path.resolve(opts.outputPath);
+    if (opts.allowedBaseDir) {
+      const resolvedBase = path.resolve(opts.allowedBaseDir);
+      if (!resolvedOut.startsWith(resolvedBase + path.sep)) {
+        throw new Error(
+          `Resource output path "${opts.outputPath}" escapes allowed directory (path traversal rejected)`,
+        );
+      }
+    }
+
+    await fs.mkdir(path.dirname(resolvedOut), { recursive: true });
+    await this.runLark(
+      [
+        "im",
+        "+messages-resources-download",
+        "--message-id",
+        opts.messageId,
+        "--file-key",
+        opts.fileKey,
+        "--type",
+        opts.type,
+        "--output",
+        resolvedOut,
+      ],
+      "bot",
+    );
+
+    const maxBytes = opts.maxBytes ?? DEFAULT_MAX_RESOURCE_BYTES;
+    const stat = await fs.stat(resolvedOut);
+    if (stat.size > maxBytes) {
+      await fs.rm(resolvedOut, { force: true });
+      throw new Error(
+        `Downloaded resource "${path.basename(resolvedOut)}" exceeds max size (${stat.size} > ${maxBytes} bytes)`,
+      );
+    }
+
+    return { sizeBytes: stat.size };
+  }
+}
+
+export function buildProjectSelectCard(opts: {
+  sessionId: string;
+  projects: ProjectConfig[];
+  previewText: string;
+}): FeishuCard20 {
+  const preview = truncateUtf8Bytes(opts.previewText, 400).text;
+  const options = opts.projects.map((p) => ({
+    text: {
+      tag: "plain_text",
+      content: `${p.name} (${p.executionTarget === "remote" ? "云端" : "本地"})`,
+    },
+    value: p.slug,
+  }));
+
+  return {
+    schema: "2.0",
+    config: { wide_screen_mode: true },
+    header: {
+      template: "blue",
+      title: { tag: "plain_text", content: "选择目标代码仓库开始 Spec 评估" },
+    },
+    body: {
+      elements: [
+        {
+          tag: "markdown",
+          content: `**已收到需求输入**：\n> ${preview.replace(/\n/g, "\n> ")}`,
+        },
+        {
+          tag: "select_static",
+          name: "project_select",
+          placeholder: { tag: "plain_text", content: "请选择目标项目..." },
+          value: { sessionId: opts.sessionId, action: "select_project" },
+          options,
+        },
+      ],
+    },
+  };
+}
+
+export function buildSpecReviewCard(opts: {
+  sessionId: string;
+  projectName: string;
+  executionTarget: ExecutionTarget;
+  summaryMarkdown: string;
+  specMarkdown: string;
+  agyConversationId?: string;
+  warnings?: string[];
+}): FeishuCard20 {
+  const targetLabel = opts.executionTarget === "remote" ? "云端 Remote Agent" : "本机/云主机 Local";
+  const warningsBlock =
+    opts.warnings && opts.warnings.length > 0
+      ? `\n\n> ⚠️ **注意事项**：\n${opts.warnings.map((w) => `> - ${w}`).join("\n")}`
+      : "";
+
+  const truncatedSummary = truncateUtf8Bytes(opts.summaryMarkdown, 5_000);
+  const truncatedSpec = truncateUtf8Bytes(opts.specMarkdown, CARD_PREVIEW_MAX_BYTES);
+  const specSection = opts.specMarkdown.trim()
+    ? `\n\n---\n**最新 Spec 草案预览**：\n${truncatedSpec.text}${
+        truncatedSpec.truncated
+          ? "\n\n> *(内容较长已截断预览，点击下方「确认锁定 Spec」后将写入完整版 Markdown 文件)*"
+          : ""
+      }`
+    : "";
+
+  const convHint = opts.agyConversationId
+    ? `\n\n会话 ID：\`${opts.agyConversationId}\`（直接在本话题回复可继续修订；\`//\` 开头视为旁白忽略）`
+    : "\n\n直接在本话题回复可继续修订；`//` 开头视为旁白忽略。";
+
+  return {
+    schema: "2.0",
+    config: { wide_screen_mode: true },
+    header: {
+      template: "indigo",
+      title: {
+        tag: "plain_text",
+        content: `[Spec 评估] ${opts.projectName} · ${targetLabel}`,
+      },
+    },
+    body: {
+      elements: [
+        {
+          tag: "markdown",
+          content: `${truncatedSummary.text}${warningsBlock}${specSection}${convHint}`,
+        },
+        {
+          tag: "column_set",
+          flex_mode: "none",
+          columns: [
+            {
+              tag: "column",
+              width: "auto",
+              elements: [
+                {
+                  tag: "button",
+                  type: "primary",
+                  text: { tag: "plain_text", content: "✅ 确认锁定 Spec" },
+                  value: { sessionId: opts.sessionId, action: "confirm_spec" },
+                },
+              ],
+            },
+            {
+              tag: "column",
+              width: "auto",
+              elements: [
+                {
+                  tag: "button",
+                  type: "default",
+                  text: { tag: "plain_text", content: "🗑️ 关闭会话" },
+                  value: { sessionId: opts.sessionId, action: "close_session" },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+export function buildLockedSpecCard(opts: {
+  sessionId: string;
+  projectName: string;
+  specPath: string;
+  specSha256: string;
+  agyConversationId?: string;
+  confirmedByOpenId: string;
+}): FeishuCard20 {
+  const resumeLine = opts.agyConversationId
+    ? `\n- **接力续跑命令**：\`agy -r ${opts.agyConversationId}\``
+    : "";
+  return {
+    schema: "2.0",
+    config: { wide_screen_mode: true },
+    header: {
+      template: "green",
+      title: { tag: "plain_text", content: `✅ Spec 已锁定 · ${opts.projectName}` },
+    },
+    body: {
+      elements: [
+        {
+          tag: "markdown",
+          content: [
+            `- **落盘路径**：\`${opts.specPath}\``,
+            `- **SHA-256**：\`${opts.specSha256.slice(0, 12)}\``,
+            `- **确认人**：\`${opts.confirmedByOpenId}\`${resumeLine}`,
+            `- **重新修订**：在话题内发送 \`/reopen\` 可重新激活修订。`,
+          ].join("\n"),
+        },
+      ],
+    },
+  };
+}
+
+export function buildClosedSessionCard(opts: {
+  sessionId: string;
+  projectName: string;
+  closedByOpenId: string;
+}): FeishuCard20 {
+  return {
+    schema: "2.0",
+    config: { wide_screen_mode: true },
+    header: {
+      template: "grey",
+      title: { tag: "plain_text", content: `🗑️ 会话已关闭 · ${opts.projectName}` },
+    },
+    body: {
+      elements: [
+        {
+          tag: "markdown",
+          content: `会话 \`${opts.sessionId.slice(0, 8)}\` 已由 \`${opts.closedByOpenId}\` 关闭。如需重新激活，请在话题内发送 \`/reopen\`。`,
+        },
+      ],
+    },
+  };
+}
