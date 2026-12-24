@@ -4,7 +4,10 @@ import path from "node:path";
 import type { AgyCliRunner } from "../agy/cli-runner.js";
 import {
   buildFollowUpPrompt,
+  buildInitialPlanPrompt,
   buildInitialSpecPrompt,
+  buildPlanFollowUpPrompt,
+  parseAgyPlanReply,
   parseAgySpecReply,
 } from "../agy/prompt-builder.js";
 import type { BotConfig, ProjectConfig, ProjectsRegistry } from "../config.js";
@@ -12,7 +15,9 @@ import type { BotStore, SessionRecord } from "../db.js";
 import type { ParsedCardAction, ParsedImMessage } from "../feishu/event-parser.js";
 import {
   buildClosedSessionCard,
+  buildLockedPlanCard,
   buildLockedSpecCard,
+  buildPlanReviewCard,
   buildProjectSelectCard,
   buildSpecReviewCard,
   type FeishuTransport,
@@ -21,6 +26,7 @@ import { normalizeIncomingMessage } from "../intake/normalizer.js";
 import {
   NoopPhase2Executor,
   type Phase2ExecutorPort,
+  type PlanHandoffRecord,
   type SpecHandoffRecord,
 } from "./phase2-port.js";
 
@@ -267,12 +273,25 @@ export class SessionService {
       return;
     }
 
-    if (session.status === "SPEC_CONFIRMED" || session.status === "CLOSED") {
+    if (session.status === "SPEC_CONFIRMED" && /^\/plan(?:\s|$)/i.test(trimmed)) {
+      this.enqueueForSession(session.sessionId, () =>
+        this.executePlanTurn(session.sessionId, msg, true),
+      );
+      return;
+    }
+
+    if (
+      session.status === "SPEC_CONFIRMED" ||
+      session.status === "PLAN_CONFIRMED" ||
+      session.status === "CLOSED"
+    ) {
       if (!/^\/reopen(?:\s|$)/i.test(trimmed)) {
         return;
       }
+      const nextStatus =
+        session.status === "PLAN_CONFIRMED" ? "PLAN_WAITING_FEEDBACK" : "WAITING_FEEDBACK";
       this.store.updateSession(session.sessionId, {
-        status: "WAITING_FEEDBACK",
+        status: nextStatus,
         updatedAtMs: this.nowMs(),
       });
       const rest = trimmed.replace(/^\/reopen\s*/i, "").trim();
@@ -284,6 +303,17 @@ export class SessionService {
         return;
       }
       msg = { ...msg, content: rest };
+      session = this.store.getSession(session.sessionId)!;
+    }
+
+    if (
+      session.status === "PLANNING" ||
+      session.status === "PLAN_WAITING_FEEDBACK"
+    ) {
+      this.enqueueForSession(session.sessionId, () =>
+        this.executePlanTurn(session.sessionId, msg, false),
+      );
+      return;
     }
 
     this.enqueueForSession(session.sessionId, () => {
@@ -449,13 +479,189 @@ export class SessionService {
     });
   }
 
+  private async executePlanTurn(
+    sessionId: string,
+    msg: ParsedImMessage | undefined,
+    isInitialPlan: boolean,
+  ): Promise<void> {
+    const session = this.store.getSession(sessionId);
+    if (!session || !session.projectSlug) return;
+    const project = this.registry.projects[session.projectSlug];
+    if (!project) return;
+
+    this.store.updateSession(sessionId, {
+      status: "PLANNING",
+      updatedAtMs: this.nowMs(),
+    });
+
+    const progressMsg = await this.transport.replyTextInThread(
+      session.rootMessageId,
+      `⏳ [${project.name}] 正在${isInitialPlan ? "基于已锁定 Spec 生成开发计划" : "修订开发计划"}...`,
+    );
+
+    let prompt: string;
+    let warnings: string[] = [];
+    let attachmentDir: string | undefined;
+    let triggerMsgId = session.rootMessageId;
+
+    if (isInitialPlan) {
+      prompt = buildInitialPlanPrompt({
+        project,
+        specPath: session.confirmedSpecPath ?? "docs/superpowers/specs/spec.md",
+        specMarkdown: session.latestSpecMarkdown ?? "",
+      });
+      this.store.appendTurn({
+        sessionId,
+        triggerMessageId: msg?.messageId ?? session.rootMessageId,
+        role: "user",
+        promptOrResponse: "/plan",
+        durationMs: 0,
+        createdAtMs: this.nowMs(),
+      });
+    } else if (msg) {
+      triggerMsgId = msg.messageId;
+      const requirement = await normalizeIncomingMessage({
+        message: msg,
+        sessionId,
+        runsDir: this.config.runsDir,
+        transport: this.transport,
+        includeQuotedParent: false,
+      });
+      warnings = [...requirement.warnings];
+      attachmentDir = requirement.attachmentDir;
+      prompt = buildPlanFollowUpPrompt({ requirement });
+      this.store.appendTurn({
+        sessionId,
+        triggerMessageId: msg.messageId,
+        role: "user",
+        promptOrResponse: requirement.rawText,
+        durationMs: 0,
+        createdAtMs: this.nowMs(),
+      });
+    } else {
+      return;
+    }
+
+    const workingDir =
+      project.executionTarget === "local" && project.repoDir
+        ? project.repoDir
+        : path.join(this.config.runsDir, sessionId);
+    if (project.executionTarget === "remote") {
+      await fs.mkdir(workingDir, { recursive: true });
+    }
+
+    let lastEditMs = 0;
+    const result = await this.semaphore.run(() =>
+      this.agyRunner.runTurn({
+        project,
+        prompt,
+        conversationId: session.agyConversationId,
+        attachmentDir,
+        workingDir,
+        timeoutSec: this.config.agyTurnTimeoutSec,
+        model: this.config.agyModel,
+        onConversationId: (convId) => {
+          this.store.updateSession(sessionId, {
+            agyConversationId: convId,
+            updatedAtMs: this.nowMs(),
+          });
+        },
+        onProgress: (toolName) => {
+          const now = this.nowMs();
+          if (now - lastEditMs >= this.config.progressEditIntervalMs) {
+            lastEditMs = now;
+            void this.transport
+              .editMessageText(
+                progressMsg.messageId,
+                `⏳ [${project.name}] 正在编写开发计划（最近步骤：${toolName}）...`,
+              )
+              .catch(() => undefined);
+          }
+        },
+      }),
+    );
+
+    if (!result.ok) {
+      this.store.updateSession(sessionId, {
+        status: session.latestPlanMarkdown ? "PLAN_WAITING_FEEDBACK" : "SPEC_CONFIRMED",
+        agyConversationId: result.conversationId ?? session.agyConversationId,
+        updatedAtMs: this.nowMs(),
+      });
+      await this.transport
+        .editMessageText(
+          progressMsg.messageId,
+          `❌ [${project.name}] 开发计划生成失败：${result.error ?? "未知错误"}`,
+        )
+        .catch(() => undefined);
+      return;
+    }
+
+    const parsed = parseAgyPlanReply(result.response);
+    if (result.unexpectedDirtyFiles.length > 0) {
+      warnings.push(
+        `检测到规划期意外修改文件（请人工检查）：${result.unexpectedDirtyFiles.join(", ")}`,
+      );
+    }
+
+    const latestPlan = parsed.planMarkdown ?? session.latestPlanMarkdown ?? "";
+    const convId = result.conversationId ?? session.agyConversationId;
+
+    this.store.appendTurn({
+      sessionId,
+      triggerMessageId: triggerMsgId,
+      role: "assistant",
+      promptOrResponse: result.response,
+      durationMs: result.durationMs,
+      tokenUsageJson: result.usage ? JSON.stringify(result.usage) : undefined,
+      createdAtMs: this.nowMs(),
+    });
+
+    await this.transport
+      .editMessageText(
+        progressMsg.messageId,
+        `✅ [${project.name}] 开发计划生成完成（耗时 ${(result.durationMs / 1000).toFixed(1)}s）`,
+      )
+      .catch(() => undefined);
+
+    const planCard = buildPlanReviewCard({
+      sessionId,
+      projectName: project.name,
+      executionTarget: project.executionTarget,
+      summaryMarkdown: parsed.displayMarkdown,
+      planMarkdown: latestPlan,
+      agyConversationId: convId,
+      warnings,
+    });
+    const cardSent = await this.transport.replyCardInThread(
+      session.rootMessageId,
+      planCard,
+    );
+
+    const currentBeforeWrite = this.store.getSession(sessionId);
+    if (
+      !currentBeforeWrite ||
+      currentBeforeWrite.status === "PLAN_CONFIRMED" ||
+      currentBeforeWrite.status === "CLOSED"
+    ) {
+      return;
+    }
+
+    this.store.updateSession(sessionId, {
+      agyConversationId: convId,
+      latestPlanMarkdown: latestPlan || undefined,
+      activeCardMessageId: cardSent.messageId,
+      status: "PLAN_WAITING_FEEDBACK",
+      updatedAtMs: this.nowMs(),
+    });
+  }
+
   private isCardOperatorAllowed(
     actionKind: string,
     operatorId: string,
     session: SessionRecord,
   ): boolean {
     if (!operatorId) return false;
-    if (actionKind === "confirm_spec") {
+    if (actionKind === "confirm_spec" || actionKind === "confirm_plan") {
       if (this.config.allowedUserIds.length > 0) {
         return this.config.allowedUserIds.includes(operatorId);
       }
@@ -517,7 +723,11 @@ export class SessionService {
     }
 
     if (actionKind === "close_session") {
-      if (session.status === "SPEC_CONFIRMED" || session.status === "CLOSED") {
+      if (
+        session.status === "SPEC_CONFIRMED" ||
+        session.status === "PLAN_CONFIRMED" ||
+        session.status === "CLOSED"
+      ) {
         return;
       }
       const projectName =
@@ -624,6 +834,105 @@ export class SessionService {
         confirmedAtMs: now,
       };
       await this.phase2Port.onSpecConfirmed(handoff);
+      return;
+    }
+
+    if (actionKind === "generate_plan") {
+      if (session.status !== "SPEC_CONFIRMED") {
+        return;
+      }
+      this.enqueueForSession(sessionId, () =>
+        this.executePlanTurn(sessionId, undefined, true),
+      );
+      return;
+    }
+
+    if (actionKind === "confirm_plan") {
+      if (session.status !== "PLAN_WAITING_FEEDBACK") {
+        return;
+      }
+      if (!session.latestPlanMarkdown?.trim() || !session.projectSlug) {
+        await this.transport.replyTextInThread(
+          session.rootMessageId,
+          "⚠️ 当前尚无已生成的开发计划可锁定，请先等待本轮生成完成。",
+        );
+        return;
+      }
+      const project = this.registry.projects[session.projectSlug];
+      if (!project) return;
+
+      const now = this.nowMs();
+      const planContent = session.latestPlanMarkdown.trim() + "\n";
+      const planSha256 = crypto
+        .createHash("sha256")
+        .update(planContent, "utf8")
+        .digest("hex");
+
+      const archiveDir = path.join(this.config.runsDir, sessionId);
+      await fs.mkdir(archiveDir, { recursive: true });
+      const archivePlanPath = path.join(archiveDir, "plan.md");
+      await fs.writeFile(archivePlanPath, planContent, "utf8");
+
+      let planPath = archivePlanPath;
+      if (project.executionTarget === "local" && project.repoDir) {
+        const shortId = sessionId.slice(0, 8);
+        const slug = sanitizeSlug(session.topicSlug, shortId);
+        const fileName = `${formatDatePrefix(now)}-${slug}-${shortId}-plan.md`;
+        const targetDir = path.resolve(
+          project.repoDir,
+          project.planOutputDir ?? "docs/superpowers/plans",
+        );
+        await fs.mkdir(targetDir, { recursive: true });
+        planPath = path.join(targetDir, fileName);
+        await fs.writeFile(planPath, planContent, "utf8");
+      }
+
+      this.store.updateSession(sessionId, {
+        status: "PLAN_CONFIRMED",
+        confirmedPlanPath: planPath,
+        confirmedPlanSha256: planSha256,
+        updatedAtMs: now,
+      });
+
+      if (action.token) {
+        try {
+          await this.transport.updateCardByToken(
+            action.token,
+            buildLockedPlanCard({
+              sessionId,
+              projectName: project.name,
+              specPath: session.confirmedSpecPath,
+              planPath,
+              planSha256,
+              agyConversationId: session.agyConversationId,
+              confirmedByOpenId: action.operatorId,
+            }),
+          );
+        } catch (err) {
+          this.onError(err);
+          await this.transport
+            .replyTextInThread(
+              session.rootMessageId,
+              `✅ 开发计划已落盘锁定：\`${planPath}\`（卡片原地更新失败，请直接查阅路径）`,
+            )
+            .catch(() => undefined);
+        }
+      }
+
+      const planHandoff: PlanHandoffRecord = {
+        sessionId,
+        projectSlug: project.slug,
+        executionTarget: project.executionTarget,
+        repoDir: project.repoDir,
+        agyConversationId: session.agyConversationId,
+        specPath: session.confirmedSpecPath,
+        planPath,
+        archivePlanPath,
+        planSha256,
+        confirmedByOpenId: action.operatorId,
+        confirmedAtMs: now,
+      };
+      await this.phase2Port.onPlanConfirmed?.(planHandoff);
     }
   }
 }

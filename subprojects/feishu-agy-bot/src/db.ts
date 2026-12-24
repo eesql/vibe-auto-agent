@@ -9,6 +9,9 @@ export type SessionStatus =
   | "EVALUATING"
   | "WAITING_FEEDBACK"
   | "SPEC_CONFIRMED"
+  | "PLANNING"
+  | "PLAN_WAITING_FEEDBACK"
+  | "PLAN_CONFIRMED"
   | "CLOSED"
   | "FAILED";
 
@@ -26,6 +29,9 @@ export interface SessionRecord {
   latestSpecMarkdown?: string;
   confirmedSpecPath?: string;
   confirmedSpecSha256?: string;
+  latestPlanMarkdown?: string;
+  confirmedPlanPath?: string;
+  confirmedPlanSha256?: string;
   activeCardMessageId?: string;
   pendingInitialMessageJson?: string;
   createdAtMs: number;
@@ -74,6 +80,9 @@ interface SessionRow {
   latest_spec_markdown: string | null;
   confirmed_spec_path: string | null;
   confirmed_spec_sha256: string | null;
+  latest_plan_markdown: string | null;
+  confirmed_plan_path: string | null;
+  confirmed_plan_sha256: string | null;
   active_card_message_id: string | null;
   pending_initial_message_json: string | null;
   created_at_ms: number;
@@ -106,6 +115,9 @@ function rowToSession(row: SessionRow): SessionRecord {
     latestSpecMarkdown: row.latest_spec_markdown ?? undefined,
     confirmedSpecPath: row.confirmed_spec_path ?? undefined,
     confirmedSpecSha256: row.confirmed_spec_sha256 ?? undefined,
+    latestPlanMarkdown: row.latest_plan_markdown ?? undefined,
+    confirmedPlanPath: row.confirmed_plan_path ?? undefined,
+    confirmedPlanSha256: row.confirmed_plan_sha256 ?? undefined,
     activeCardMessageId: row.active_card_message_id ?? undefined,
     pendingInitialMessageJson: row.pending_initial_message_json ?? undefined,
     createdAtMs: row.created_at_ms,
@@ -155,6 +167,9 @@ export class BotStore {
         latest_spec_markdown TEXT,
         confirmed_spec_path TEXT,
         confirmed_spec_sha256 TEXT,
+        latest_plan_markdown TEXT,
+        confirmed_plan_path TEXT,
+        confirmed_plan_sha256 TEXT,
         active_card_message_id TEXT,
         pending_initial_message_json TEXT,
         created_at_ms INTEGER NOT NULL,
@@ -187,6 +202,21 @@ export class BotStore {
         received_at_ms INTEGER NOT NULL
       );
     `);
+
+    // Safe idempotent column migration for existing SQLite files created before Plan support
+    const cols = this.db
+      .prepare("PRAGMA table_info(sessions)")
+      .all() as Array<{ name: string }>;
+    const existingCols = new Set(cols.map((c) => c.name));
+    for (const colName of [
+      "latest_plan_markdown",
+      "confirmed_plan_path",
+      "confirmed_plan_sha256",
+    ]) {
+      if (!existingCols.has(colName)) {
+        this.db.exec(`ALTER TABLE sessions ADD COLUMN ${colName} TEXT;`);
+      }
+    }
   }
 
   close(): void {
@@ -298,6 +328,9 @@ export class BotStore {
           latest_spec_markdown = ?,
           confirmed_spec_path = ?,
           confirmed_spec_sha256 = ?,
+          latest_plan_markdown = ?,
+          confirmed_plan_path = ?,
+          confirmed_plan_sha256 = ?,
           active_card_message_id = ?,
           pending_initial_message_json = ?,
           updated_at_ms = ?
@@ -312,6 +345,9 @@ export class BotStore {
         merged.latestSpecMarkdown ?? null,
         merged.confirmedSpecPath ?? null,
         merged.confirmedSpecSha256 ?? null,
+        merged.latestPlanMarkdown ?? null,
+        merged.confirmedPlanPath ?? null,
+        merged.confirmedPlanSha256 ?? null,
         merged.activeCardMessageId ?? null,
         merged.pendingInitialMessageJson ?? null,
         merged.updatedAtMs,

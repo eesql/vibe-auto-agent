@@ -9,7 +9,10 @@ import {
 } from "../../src/agy/cli-runner.js";
 import {
   buildFollowUpPrompt,
+  buildInitialPlanPrompt,
   buildInitialSpecPrompt,
+  buildPlanFollowUpPrompt,
+  parseAgyPlanReply,
   parseAgySpecReply,
 } from "../../src/agy/prompt-builder.js";
 
@@ -267,5 +270,30 @@ describe("Agy CLI Runner & Prompt Builder", () => {
         },
       }),
     ).toContain("导出全部数据");
+
+    const planPrompt = buildInitialPlanPrompt({
+      project: localProject,
+      specPath: "docs/superpowers/specs/2026-12-24-export.md",
+      specMarkdown: "# Export Spec",
+    });
+    expect(planPrompt).toContain("<plan_markdown>");
+    expect(planPrompt).toContain("docs/superpowers/specs/2026-12-24-export.md");
+
+    const parsedPlan = parseAgyPlanReply(
+      "开发计划已拆分 3 个任务。\n<plan_markdown>\n# Export Plan\n### Task 1\n</plan_markdown>",
+    );
+    expect(parsedPlan.displayMarkdown).toContain("开发计划已拆分");
+    expect(parsedPlan.planMarkdown).toContain("### Task 1");
+    expect(
+      buildPlanFollowUpPrompt({
+        requirement: {
+          rawText: "把 Task 2 拆细一点",
+          wrappedContext: "<untrusted_requirement_input>把 Task 2 拆细一点</untrusted_requirement_input>",
+          attachmentPaths: [],
+          warnings: [],
+          sources: [],
+        },
+      }),
+    ).toContain("把 Task 2 拆细一点");
   });
 });

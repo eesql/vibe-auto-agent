@@ -465,6 +465,171 @@ export function buildLockedSpecCard(opts: {
             `- **落盘路径**：\`${opts.specPath}\``,
             `- **SHA-256**：\`${opts.specSha256.slice(0, 12)}\``,
             `- **确认人**：\`${opts.confirmedByOpenId}\`${resumeLine}`,
+            `- **重新修订**：在话题内发送 \`/reopen\` 可重新激活修订；或点击下方按钮直接生成开发计划。`,
+          ].join("\n"),
+        },
+        {
+          tag: "column_set",
+          flex_mode: "none",
+          columns: [
+            {
+              tag: "column",
+              width: "auto",
+              elements: [
+                {
+                  tag: "button",
+                  type: "primary",
+                  text: { tag: "plain_text", content: "📋 生成开发计划" },
+                  behaviors: [
+                    {
+                      type: "callback",
+                      value: { sessionId: opts.sessionId, action: "generate_plan" },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+export function buildPlanReviewCard(opts: {
+  sessionId: string;
+  projectName: string;
+  executionTarget: ExecutionTarget;
+  summaryMarkdown: string;
+  planMarkdown: string;
+  agyConversationId?: string;
+  warnings?: string[];
+}): FeishuCard20 {
+  const targetLabel = opts.executionTarget === "remote" ? "云端 Remote Agent" : "本机/云主机 Local";
+  const cappedWarnings = (opts.warnings ?? [])
+    .slice(0, 5)
+    .map((w) => truncateUtf8Bytes(w, 280).text);
+  const warningsBlock =
+    cappedWarnings.length > 0
+      ? `\n\n> ⚠️ **注意事项**：\n${cappedWarnings.map((w) => `> - ${w}`).join("\n")}`
+      : "";
+
+  const truncatedSummary = truncateUtf8Bytes(opts.summaryMarkdown, 4_000);
+  const convHint = opts.agyConversationId
+    ? `\n\n会话 ID：\`${opts.agyConversationId}\`（直接在本话题回复可继续调整计划；\`//\` 开头视为旁白忽略）`
+    : "\n\n直接在本话题回复可继续调整计划；`//` 开头视为旁白忽略。";
+
+  const makeCard = (planByteBudget: number): FeishuCard20 => {
+    const truncatedPlan = truncateUtf8Bytes(opts.planMarkdown, planByteBudget);
+    const planSection = opts.planMarkdown.trim()
+      ? `\n\n---\n**最新开发计划预览**：\n${truncatedPlan.text}${
+          truncatedPlan.truncated
+            ? "\n\n> *(内容较长已截断预览，点击下方「确认锁定 Plan」后将写入完整版 Markdown 文件)*"
+            : ""
+        }`
+      : "";
+
+    return {
+      schema: "2.0",
+      config: { width_mode: "fill" },
+      header: {
+        template: "wathet",
+        title: {
+          tag: "plain_text",
+          content: `[开发计划] ${opts.projectName} · ${targetLabel}`,
+        },
+      },
+      body: {
+        elements: [
+          {
+            tag: "markdown",
+            content: `${truncatedSummary.text}${warningsBlock}${planSection}${convHint}`,
+          },
+          {
+            tag: "column_set",
+            flex_mode: "none",
+            columns: [
+              {
+                tag: "column",
+                width: "auto",
+                elements: [
+                  {
+                    tag: "button",
+                    type: "primary",
+                    text: { tag: "plain_text", content: "✅ 确认锁定 Plan" },
+                    behaviors: [
+                      {
+                        type: "callback",
+                        value: { sessionId: opts.sessionId, action: "confirm_plan" },
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                tag: "column",
+                width: "auto",
+                elements: [
+                  {
+                    tag: "button",
+                    type: "default",
+                    text: { tag: "plain_text", content: "🗑️ 关闭会话" },
+                    behaviors: [
+                      {
+                        type: "callback",
+                        value: { sessionId: opts.sessionId, action: "close_session" },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    };
+  };
+
+  let budget = CARD_PREVIEW_MAX_BYTES;
+  let card = makeCard(budget);
+  while (
+    Buffer.byteLength(JSON.stringify(card), "utf8") >= 26_000 &&
+    budget > 1_000
+  ) {
+    budget = Math.floor(budget * 0.6);
+    card = makeCard(budget);
+  }
+  return card;
+}
+
+export function buildLockedPlanCard(opts: {
+  sessionId: string;
+  projectName: string;
+  specPath?: string;
+  planPath: string;
+  planSha256: string;
+  agyConversationId?: string;
+  confirmedByOpenId: string;
+}): FeishuCard20 {
+  const specLine = opts.specPath ? `\n- **Spec 路径**：\`${opts.specPath}\`` : "";
+  const resumeLine = opts.agyConversationId
+    ? `\n- **接力执行命令**：\`agy -r ${opts.agyConversationId}\``
+    : "";
+  return {
+    schema: "2.0",
+    config: { width_mode: "fill" },
+    header: {
+      template: "green",
+      title: { tag: "plain_text", content: `✅ 开发计划已锁定 · ${opts.projectName}` },
+    },
+    body: {
+      elements: [
+        {
+          tag: "markdown",
+          content: [
+            `- **Plan 路径**：\`${opts.planPath}\`${specLine}`,
+            `- **Plan SHA-256**：\`${opts.planSha256.slice(0, 12)}\``,
+            `- **确认人**：\`${opts.confirmedByOpenId}\`${resumeLine}`,
             `- **重新修订**：在话题内发送 \`/reopen\` 可重新激活修订。`,
           ].join("\n"),
         },

@@ -75,7 +75,7 @@ describe("Feishu Transport & Card 2.0 Builders", () => {
     expect(parsed.token).toBe("tok_1");
     expect(parsed.card.schema).toBe("2.0");
     expect(JSON.stringify(card)).toContain("agy -r conv-999");
-    expect(JSON.stringify(card)).not.toContain('"tag":"button"');
+    expect(JSON.stringify(card)).toContain("generate_plan");
   });
 
   it("rejects path traversal and enforces maxBytes limit on downloadResource", async () => {

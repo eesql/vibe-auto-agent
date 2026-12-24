@@ -75,3 +75,54 @@ export function parseAgySpecReply(responseText: string): ParsedSpecReply {
     topicSlug,
   };
 }
+
+export interface ParsedPlanReply {
+  displayMarkdown: string;
+  planMarkdown?: string;
+}
+
+export function buildInitialPlanPrompt(opts: {
+  project: ProjectConfig;
+  specPath: string;
+  specMarkdown: string;
+}): string {
+  return [
+    `Spec 已确认并落盘（路径：${opts.specPath}）。现在请继续在只读规划模式（plan mode）下，为项目「${opts.project.name}」基于已锁定 Spec 编写可执行的**开发实施计划（Implementation Plan）**（仍不修改业务源码）。`,
+    `请严格按以下两部分输出中文回复：`,
+    `1. **开发计划摘要**：简述任务拆分数、关键里程碑、预计涉及的前后端模块与主要风险点。`,
+    `2. **完整开发计划**：使用 <plan_markdown> 与 </plan_markdown> 包裹完整 Markdown 文档，必须包含：`,
+    `   - 总体目标、技术栈与依赖边界`,
+    `   - 拆分为多个独立可测的 Task（### Task 1 / Task 2 ...），每个 Task 写明：涉及新建/修改文件、核心接口签名、TDD 单元测试断言要点与验证命令`,
+    `   - 最终整体验证清单（typecheck / test / build / 联调回归点）`,
+    ``,
+    `已锁定 Spec 内容如下：`,
+    opts.specMarkdown,
+  ].join("\n");
+}
+
+export function buildPlanFollowUpPrompt(opts: {
+  requirement: NormalizedRequirement;
+}): string {
+  return [
+    `用户在飞书话题中发来了针对当前开发计划（Implementation Plan）的修订意见或追问（仍处于只读规划模式，请勿修改业务源码）。`,
+    `请结合当前计划上下文回答或修订；如果你修订了计划，请再次用 <plan_markdown>...</plan_markdown> 输出最新完整版开发计划；若仅为纯问答，可省略该标签。`,
+    opts.requirement.wrappedContext,
+  ].join("\n");
+}
+
+const PLAN_TAG_REGEX = /<plan_markdown>\s*([\s\S]*?)\s*<\/plan_markdown>/i;
+
+export function parseAgyPlanReply(responseText: string): ParsedPlanReply {
+  const match = responseText.match(PLAN_TAG_REGEX);
+  if (!match) {
+    return {
+      displayMarkdown: responseText.trim(),
+    };
+  }
+  const cleanedPlan = match[1].trim();
+  const displayMarkdown = responseText.replace(PLAN_TAG_REGEX, "").trim();
+  return {
+    displayMarkdown: displayMarkdown || "开发计划已更新，请查看下方预览。",
+    planMarkdown: cleanedPlan || undefined,
+  };
+}

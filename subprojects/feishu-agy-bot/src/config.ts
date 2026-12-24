@@ -9,6 +9,7 @@ const RawProjectEntrySchema = z.object({
   executionTarget: ExecutionTargetSchema.default("local"),
   repoDir: z.string().min(1).optional(),
   specOutputDir: z.string().min(1).default("docs/superpowers/specs"),
+  planOutputDir: z.string().min(1).default("docs/superpowers/plans"),
   remoteProjectId: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
 });
@@ -27,6 +28,7 @@ export interface ProjectConfig {
   executionTarget: ExecutionTarget;
   repoDir?: string;
   specOutputDir: string;
+  planOutputDir?: string;
   remoteProjectId?: string;
   model?: string;
 }
@@ -136,6 +138,7 @@ export function loadProjectsRegistry(
       executionTarget: entry.executionTarget,
       repoDir: entry.repoDir,
       specOutputDir: entry.specOutputDir,
+      planOutputDir: entry.planOutputDir,
       remoteProjectId: entry.remoteProjectId,
       model: entry.model,
     };

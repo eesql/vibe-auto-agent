@@ -459,4 +459,107 @@ describe("SessionService Orchestrator", () => {
     expect(h.handoffs).toHaveLength(1);
     h.store.close();
   });
+
+  it("generates, refines in-thread, and locks a development Plan after Spec confirmation", async () => {
+    let callIdx = 0;
+    const planHandoffs: unknown[] = [];
+    const h = createHarness({
+      agyRunTurn: async (req) => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          req.onConversationId?.("conv-plan-flow");
+          return {
+            ok: true,
+            conversationId: "conv-plan-flow",
+            response: "Spec 初稿\n<spec_markdown>\n<!-- slug: row-edit -->\n# Row Edit Spec\n</spec_markdown>",
+            durationMs: 10,
+            unexpectedDirtyFiles: [],
+          };
+        }
+        if (callIdx === 2) {
+          return {
+            ok: true,
+            conversationId: req.conversationId,
+            response: "计划初稿\n<plan_markdown>\n# Row Edit Plan v1\n### Task 1\n</plan_markdown>",
+            durationMs: 12,
+            unexpectedDirtyFiles: [],
+          };
+        }
+        return {
+          ok: true,
+          conversationId: req.conversationId,
+          response: "已细化测试步骤\n<plan_markdown>\n# Row Edit Plan v2\n### Task 1\n### Task 2\n</plan_markdown>",
+          durationMs: 11,
+          unexpectedDirtyFiles: [],
+        };
+      },
+    });
+    (h.service as unknown as { phase2Port: { onPlanConfirmed?: (r: unknown) => Promise<void> } }).phase2Port.onPlanConfirmed = async (r) => {
+      planHandoffs.push(r);
+    };
+
+    // 1. Draft & confirm Spec
+    await h.service.handleMessage(makeMsg({ messageId: "om_pf_1", content: "支持时序行编辑" }));
+    await h.service.drain();
+    const sess = h.store.findSessionByRootMessage("om_pf_1")!;
+    await h.service.handleCardAction({
+      eventId: "ev_lock_spec",
+      operatorId: "ou_eric",
+      chatId: "oc_p2p_eric",
+      messageId: sess.activeCardMessageId!,
+      token: "tok_spec",
+      actionTag: "button",
+      actionValue: { sessionId: sess.sessionId, action: "confirm_spec" },
+      raw: {},
+    });
+    expect(h.store.getSession(sess.sessionId)?.status).toBe("SPEC_CONFIRMED");
+    expect(JSON.stringify(h.updatedCards[0].card)).toContain("generate_plan");
+
+    // 2. Click generate_plan -> runs Turn 2 reusing conv-plan-flow
+    await h.service.handleCardAction({
+      eventId: "ev_gen_plan",
+      operatorId: "ou_eric",
+      chatId: "oc_p2p_eric",
+      messageId: sess.activeCardMessageId!,
+      token: "tok_plan_gen",
+      actionTag: "button",
+      actionValue: { sessionId: sess.sessionId, action: "generate_plan" },
+      raw: {},
+    });
+    await h.service.drain();
+    expect(h.agyCalls).toHaveLength(2);
+    expect(h.agyCalls[1].conversationId).toBe("conv-plan-flow");
+    expect(h.store.getSession(sess.sessionId)?.status).toBe("PLAN_WAITING_FEEDBACK");
+
+    // 3. Refine Plan in-thread -> runs Turn 3
+    await h.service.handleMessage(
+      makeMsg({
+        messageId: "om_pf_2",
+        rootId: "om_pf_1",
+        content: "补充前端单测任务",
+      }),
+    );
+    await h.service.drain();
+    expect(h.agyCalls).toHaveLength(3);
+    expect(h.store.getSession(sess.sessionId)?.latestPlanMarkdown).toContain("Row Edit Plan v2");
+
+    // 4. Lock Plan -> writes docs/superpowers/plans/...-plan.md & emits onPlanConfirmed
+    await h.service.handleCardAction({
+      eventId: "ev_lock_plan",
+      operatorId: "ou_eric",
+      chatId: "oc_p2p_eric",
+      messageId: h.store.getSession(sess.sessionId)!.activeCardMessageId!,
+      token: "tok_lock_plan",
+      actionTag: "button",
+      actionValue: { sessionId: sess.sessionId, action: "confirm_plan" },
+      raw: {},
+    });
+    const finalSess = h.store.getSession(sess.sessionId)!;
+    expect(finalSess.status).toBe("PLAN_CONFIRMED");
+    expect(finalSess.confirmedPlanPath).toBeTruthy();
+    expect(fs.existsSync(finalSess.confirmedPlanPath!)).toBe(true);
+    expect(fs.readFileSync(finalSess.confirmedPlanPath!, "utf8")).toContain("Row Edit Plan v2");
+    expect(planHandoffs).toHaveLength(1);
+    h.store.close();
+  });
 });
