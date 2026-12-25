@@ -471,7 +471,7 @@ describe("SessionService Orchestrator", () => {
           return {
             ok: true,
             conversationId: "conv-plan-flow",
-            response: "Spec 初稿\n<spec_markdown>\n<!-- slug: row-edit -->\n# Row Edit Spec\n</spec_markdown>",
+            response: "Spec 初稿\n<spec_markdown>\n<!-- slug: 发酵时序行编辑 -->\n# 发酵时序行编辑 Spec\n</spec_markdown>",
             durationMs: 10,
             unexpectedDirtyFiles: [],
           };
@@ -556,7 +556,9 @@ describe("SessionService Orchestrator", () => {
     });
     const finalSess = h.store.getSession(sess.sessionId)!;
     expect(finalSess.status).toBe("PLAN_CONFIRMED");
+    expect(finalSess.confirmedSpecPath).toContain("发酵时序行编辑");
     expect(finalSess.confirmedPlanPath).toBeTruthy();
+    expect(finalSess.confirmedPlanPath).toContain("发酵时序行编辑");
     expect(fs.existsSync(finalSess.confirmedPlanPath!)).toBe(true);
     expect(fs.readFileSync(finalSess.confirmedPlanPath!, "utf8")).toContain("Row Edit Plan v2");
     expect(planHandoffs).toHaveLength(1);

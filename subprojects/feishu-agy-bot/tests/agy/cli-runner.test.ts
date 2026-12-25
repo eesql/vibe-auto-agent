@@ -244,6 +244,16 @@ describe("Agy CLI Runner & Prompt Builder", () => {
     expect(parsed.topicSlug).toBe("export-csv");
     expect(parsed.specMarkdown).toContain("# 导出 CSV 功能 Spec");
 
+    const parsedChineseSlug = parseAgySpecReply(
+      "<spec_markdown>\n<!-- slug: 发酵时序行编辑优化 -->\n# 发酵时序行编辑 Spec\n</spec_markdown>",
+    );
+    expect(parsedChineseSlug.topicSlug).toBe("发酵时序行编辑优化");
+
+    const parsedHeadingFallback = parseAgySpecReply(
+      "<spec_markdown>\n# 发酵数据结构与时序优化\n## 1. 背景与目标\n内容\n</spec_markdown>",
+    );
+    expect(parsedHeadingFallback.topicSlug).toBe("发酵数据结构与时序优化");
+
     const qaOnly = parseAgySpecReply("这里是指仅导出当前筛选页还是全部数据？");
     expect(qaOnly.specMarkdown).toBeUndefined();
     expect(qaOnly.displayMarkdown).toContain("仅导出当前筛选页");

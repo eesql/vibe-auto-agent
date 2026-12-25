@@ -24,7 +24,7 @@ export function buildInitialSpecPrompt(opts: {
     attachmentsHint,
     `请先只读检视代码库相关模块，然后严格按以下两部分输出中文回复：`,
     `1. **飞书评估摘要**：简洁说明可行性结论、预计影响模块/文件、复杂度判断（轻/中/重）、潜在风险，以及最多 3 个最关键的待澄清问题（如信息已充分可直接写“无阻塞问题，可直接确认”）。`,
-    `2. **完整 Spec 草案**：使用 <spec_markdown> 与 </spec_markdown> 包裹完整 Markdown 文档，首行可附 <!-- slug: short-english-slug -->，必须包含：`,
+    `2. **完整 Spec 草案**：使用 <spec_markdown> 与 </spec_markdown> 包裹完整 Markdown 文档，首行必须附中文短摘要标签 <!-- slug: 4到14字中文短摘要 -->（例如 <!-- slug: 发酵时序行编辑优化 -->，不含斜杠或空格），必须包含：`,
     `   - ## 1. 背景与目标`,
     `   - ## 2. 范围与非目标`,
     `   - ## 3. 技术方案与涉及文件`,
@@ -52,7 +52,18 @@ export function buildFollowUpPrompt(opts: {
 }
 
 const SPEC_TAG_REGEX = /<spec_markdown>\s*([\s\S]*?)\s*<\/spec_markdown>/i;
-const SLUG_COMMENT_REGEX = /<!--\s*slug:\s*([a-z0-9][a-z0-9-_]{1,48})\s*-->/i;
+const SLUG_COMMENT_REGEX = /<!--\s*slug:\s*([^\r\n>]{1,48}?)\s*-->/i;
+
+export function extractMarkdownHeadingSlug(markdown: string | undefined): string | undefined {
+  if (!markdown) return undefined;
+  const headingMatch = markdown.match(/^\s*#\s+(.+)$/m);
+  if (!headingMatch?.[1]) return undefined;
+  const cleaned = headingMatch[1]
+    .replace(/[*_`]/g, "")
+    .replace(/(?:功能)?(?:Spec|规格说明|设计文档|开发计划|实施计划|Implementation\s*Plan)\s*$/i, "")
+    .trim();
+  return cleaned || undefined;
+}
 
 export function parseAgySpecReply(responseText: string): ParsedSpecReply {
   const match = responseText.match(SPEC_TAG_REGEX);
@@ -64,8 +75,9 @@ export function parseAgySpecReply(responseText: string): ParsedSpecReply {
 
   const rawSpec = match[1].trim();
   const slugMatch = rawSpec.match(SLUG_COMMENT_REGEX);
-  const topicSlug = slugMatch ? slugMatch[1].toLowerCase() : undefined;
   const cleanedSpec = rawSpec.replace(SLUG_COMMENT_REGEX, "").trim();
+  const topicSlug =
+    slugMatch?.[1]?.trim() || extractMarkdownHeadingSlug(cleanedSpec);
 
   const displayMarkdown = responseText.replace(SPEC_TAG_REGEX, "").trim();
 

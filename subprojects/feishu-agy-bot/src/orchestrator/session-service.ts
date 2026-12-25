@@ -7,6 +7,7 @@ import {
   buildInitialPlanPrompt,
   buildInitialSpecPrompt,
   buildPlanFollowUpPrompt,
+  extractMarkdownHeadingSlug,
   parseAgyPlanReply,
   parseAgySpecReply,
 } from "../agy/prompt-builder.js";
@@ -72,10 +73,12 @@ function formatDatePrefix(ms: number): string {
 
 function sanitizeSlug(raw: string | undefined, fallback: string): string {
   const cleaned = (raw ?? "")
-    .toLowerCase()
-    .replace(/[^a-z0-9-_]+/g, "-")
+    .trim()
+    .replace(/[^\p{L}\p{N}_-]+/gu, "-")
+    .replace(/-+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
+    .slice(0, 24)
+    .replace(/-+$/g, "");
   return cleaned || fallback;
 }
 
@@ -782,7 +785,10 @@ export class SessionService {
       let specPath = archiveSpecPath;
       if (project.executionTarget === "local" && project.repoDir) {
         const shortId = sessionId.slice(0, 8);
-        const slug = sanitizeSlug(session.topicSlug, shortId);
+        const rawSlug =
+          session.topicSlug ??
+          extractMarkdownHeadingSlug(session.latestSpecMarkdown);
+        const slug = sanitizeSlug(rawSlug, shortId);
         const fileName = `${formatDatePrefix(now)}-${slug}-${shortId}.md`;
         const targetDir = path.resolve(project.repoDir, project.specOutputDir);
         await fs.mkdir(targetDir, { recursive: true });
@@ -876,7 +882,11 @@ export class SessionService {
       let planPath = archivePlanPath;
       if (project.executionTarget === "local" && project.repoDir) {
         const shortId = sessionId.slice(0, 8);
-        const slug = sanitizeSlug(session.topicSlug, shortId);
+        const rawSlug =
+          session.topicSlug ??
+          extractMarkdownHeadingSlug(session.latestPlanMarkdown) ??
+          extractMarkdownHeadingSlug(session.latestSpecMarkdown);
+        const slug = sanitizeSlug(rawSlug, shortId);
         const fileName = `${formatDatePrefix(now)}-${slug}-${shortId}-plan.md`;
         const targetDir = path.resolve(
           project.repoDir,
