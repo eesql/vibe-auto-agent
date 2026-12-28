@@ -31,7 +31,37 @@ export interface FeishuTransportOptions {
 }
 
 const DEFAULT_MAX_RESOURCE_BYTES = 10 * 1024 * 1024;
-const CARD_PREVIEW_MAX_BYTES = 14_000;
+export const CARD_PREVIEW_MAX_BYTES = 20_000;
+
+export function splitMarkdownChunks(markdown: string, maxBytes = 10_000, maxChunks = 4): string[] {
+  const trimmed = markdown.trim();
+  if (!trimmed) return [];
+  if (Buffer.byteLength(trimmed, "utf8") <= maxBytes) return [trimmed];
+
+  const chunks: string[] = [];
+  let remaining = trimmed;
+  while (remaining.length > 0 && chunks.length < maxChunks) {
+    if (Buffer.byteLength(remaining, "utf8") <= maxBytes) {
+      chunks.push(remaining.trim());
+      remaining = "";
+      break;
+    }
+    const { text: slice } = truncateUtf8Bytes(remaining, maxBytes);
+    let cutIdx = slice.lastIndexOf("\n\n");
+    if (cutIdx < Math.floor(slice.length * 0.4)) {
+      cutIdx = slice.lastIndexOf("\n");
+    }
+    if (cutIdx < Math.floor(slice.length * 0.2)) {
+      cutIdx = slice.length;
+    }
+    chunks.push(remaining.slice(0, cutIdx).trim());
+    remaining = remaining.slice(cutIdx).trim();
+  }
+  if (remaining.length > 0 && chunks.length > 0) {
+    chunks[chunks.length - 1] += "\n\n> *(后续内容过长已省略，锁定后将落盘完整 Markdown 文件)*";
+  }
+  return chunks.filter(Boolean);
+}
 
 const defaultExecFn: CliExecFn = (bin, args, opts) =>
   new Promise((resolve) => {
@@ -361,7 +391,7 @@ export function buildSpecReviewCard(opts: {
     const specSection = opts.specMarkdown.trim()
       ? `\n\n---\n**最新 Spec 草案预览**：\n${truncatedSpec.text}${
           truncatedSpec.truncated
-            ? "\n\n> *(内容较长已截断预览，点击下方「确认锁定 Spec」后将写入完整版 Markdown 文件)*"
+            ? "\n\n> *(卡片预览已截断，完整内容已分段补发在下方回复中；确认锁定后将落盘完整 Markdown)*"
             : ""
         }`
       : "";
@@ -524,7 +554,7 @@ export function buildPlanReviewCard(opts: {
     const planSection = opts.planMarkdown.trim()
       ? `\n\n---\n**最新开发计划预览**：\n${truncatedPlan.text}${
           truncatedPlan.truncated
-            ? "\n\n> *(内容较长已截断预览，点击下方「确认锁定 Plan」后将写入完整版 Markdown 文件)*"
+            ? "\n\n> *(卡片预览已截断，完整内容已分段补发在下方回复中；确认锁定后将落盘完整 Markdown)*"
             : ""
         }`
       : "";

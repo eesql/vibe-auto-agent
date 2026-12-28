@@ -11,6 +11,7 @@ import {
   buildProjectSelectCard,
   buildSpecReviewCard,
   FeishuTransport,
+  splitMarkdownChunks,
   type CliExecFn,
 } from "../../src/feishu/transport.js";
 
@@ -232,5 +233,11 @@ describe("Feishu Transport & Card 2.0 Builders", () => {
     });
     expect(JSON.stringify(prCard)).toContain("https://github.com/org/repo/pull/9");
     expect(JSON.stringify(prCard)).not.toContain("create_pr");
+
+    const longMd = Array.from({ length: 12 }, (_, i) => `## Section ${i}\n` + "中文内容测试段落".repeat(60)).join("\n\n");
+    const chunks = splitMarkdownChunks(longMd, 4000, 4);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.length).toBeLessThanOrEqual(4);
+    expect(Buffer.byteLength(chunks[0], "utf8")).toBeLessThanOrEqual(4000);
   });
 });

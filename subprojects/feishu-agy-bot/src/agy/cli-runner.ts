@@ -30,6 +30,7 @@ export interface AgyTurnRequest {
   attachmentDir?: string;
   workingDir: string;
   timeoutSec: number;
+  idleTimeoutSec?: number;
   model?: string;
   onConversationId?: (id: string) => void;
   onProgress?: (label: string) => void;
@@ -215,19 +216,32 @@ export class AgyCliRunner {
       let deniedActions: string[] = [];
       let usage: Record<string, unknown> | undefined;
       let timedOut = false;
+      let timedOutReason: "wall" | "idle" | undefined;
       let settled = false;
 
       let killTimer: ReturnType<typeof setTimeout> | undefined;
+      const triggerTimeout = (reason: "wall" | "idle") => {
+        if (settled || timedOut) return;
+        timedOut = true;
+        timedOutReason = reason;
+        proc.kill("SIGTERM");
+        killTimer = setTimeout(() => {
+          proc.kill("SIGKILL");
+        }, 2000);
+      };
+
       const timeoutTimer =
         req.timeoutSec > 0
-          ? setTimeout(() => {
-              timedOut = true;
-              proc.kill("SIGTERM");
-              killTimer = setTimeout(() => {
-                proc.kill("SIGKILL");
-              }, 2000);
-            }, req.timeoutSec * 1000)
+          ? setTimeout(() => triggerTimeout("wall"), req.timeoutSec * 1000)
           : undefined;
+
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      const resetIdleTimer = () => {
+        if (!req.idleTimeoutSec || req.idleTimeoutSec <= 0 || settled) return;
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => triggerTimeout("idle"), req.idleTimeoutSec * 1000);
+      };
+      resetIdleTimer();
 
       const handleLine = (line: string) => {
         const trimmed = line.trim();
@@ -266,8 +280,17 @@ export class AgyCliRunner {
             nestedStep.tool_call && typeof nestedStep.tool_call === "object"
               ? (nestedStep.tool_call as Record<string, unknown>)
               : undefined;
-          if (typeof toolCall?.name === "string" && toolCall.name.length > 0) {
-            req.onProgress?.(toolCall.name);
+          const toolInfo =
+            nestedStep.tool_info && typeof nestedStep.tool_info === "object"
+              ? (nestedStep.tool_info as Record<string, unknown>)
+              : undefined;
+          const resolvedToolName =
+            (typeof nestedStep.tool_name === "string" && nestedStep.tool_name) ||
+            (typeof toolInfo?.name === "string" && toolInfo.name) ||
+            (typeof toolCall?.name === "string" && toolCall.name) ||
+            "";
+          if (resolvedToolName.length > 0) {
+            req.onProgress?.(resolvedToolName);
           } else if (
             typeof nestedStep.step_type === "string" &&
             nestedStep.step_type !== "user_input" &&
@@ -307,6 +330,7 @@ export class AgyCliRunner {
       };
 
       proc.stdout.on("data", (chunk: Buffer | string) => {
+        resetIdleTimer();
         stdoutBuf += chunk.toString();
         const lines = stdoutBuf.split(/\r?\n/);
         stdoutBuf = lines.pop() ?? "";
@@ -316,6 +340,7 @@ export class AgyCliRunner {
       });
 
       proc.stderr.on("data", (chunk: Buffer | string) => {
+        resetIdleTimer();
         stderrBuf += chunk.toString();
       });
 
@@ -323,6 +348,7 @@ export class AgyCliRunner {
         if (settled) return;
         settled = true;
         if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (idleTimer) clearTimeout(idleTimer);
         if (killTimer) clearTimeout(killTimer);
 
         if (stdoutBuf.trim()) {
@@ -344,7 +370,10 @@ export class AgyCliRunner {
         if (spawnErr) {
           error = spawnErr.message;
         } else if (timedOut) {
-          error = `agy turn timed out after ${req.timeoutSec}s`;
+          error =
+            timedOutReason === "idle"
+              ? `agy turn stalled with no activity for ${req.idleTimeoutSec}s`
+              : `agy turn timed out after ${req.timeoutSec}s`;
         } else if (!statusOk) {
           const deniedMsg =
             deniedActions.length > 0

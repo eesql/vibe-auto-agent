@@ -399,4 +399,73 @@ describe("Agy CLI Runner & Prompt Builder", () => {
     expect(parsedRev.approved).toBe(true);
     expect(parsedRev.summary).toBe("LGTM");
   });
+
+  it("extracts tool_name from real agy step_update and triggers idle timeout on stall", async () => {
+    const onProgress = vi.fn();
+    const runner = new AgyCliRunner({
+      spawnFn: vi.fn(() =>
+        createFakeAgyProc([
+          JSON.stringify({
+            event: "step_update",
+            step_update: {
+              conversation_id: "conv-tool",
+              step_type: "tool",
+              tool_name: "read_file",
+            },
+          }),
+          JSON.stringify({
+            event: "result",
+            result: {
+              conversation_id: "conv-tool",
+              status: "SUCCESS",
+              response: "ok",
+            },
+          }),
+        ]),
+      ),
+      gitStatusFn: vi.fn().mockResolvedValue([]),
+    });
+    const okRes = await runner.runTurn({
+      project: localProject,
+      prompt: "Check",
+      workingDir: "/tmp/demo-repo",
+      timeoutSec: 60,
+      idleTimeoutSec: 30,
+      onProgress,
+    });
+    expect(okRes.ok).toBe(true);
+    expect(onProgress).toHaveBeenCalledWith("read_file");
+
+    // Stalled process triggers idle timeout before wall timeout
+    const stallRunner = new AgyCliRunner({
+      spawnFn: vi.fn(() => {
+        const emitter = new EventEmitter();
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        const proc: AgySpawnProcess = {
+          stdout,
+          stderr,
+          on: (event, listener) => {
+            emitter.on(event, listener);
+            return proc;
+          },
+          kill: () => {
+            emitter.emit("close", null);
+            return true;
+          },
+        };
+        return proc;
+      }),
+      gitStatusFn: vi.fn().mockResolvedValue([]),
+    });
+    const stallRes = await stallRunner.runTurn({
+      project: localProject,
+      prompt: "Stall",
+      workingDir: "/tmp/demo-repo",
+      timeoutSec: 60,
+      idleTimeoutSec: 0.05,
+    });
+    expect(stallRes.ok).toBe(false);
+    expect(stallRes.error).toContain("stalled with no activity");
+  });
 });

@@ -12,6 +12,9 @@ const RawProjectEntrySchema = z.object({
   specOutputDir: z.string().min(1).default("docs/superpowers/specs"),
   planOutputDir: z.string().min(1).default("docs/superpowers/plans"),
   verifyCommands: z.array(z.string().min(1)).default([]),
+  uiVerifyCommand: z.string().min(1).optional(),
+  uiScreenshotsDir: z.string().min(1).optional(),
+  releaseCommand: z.string().min(1).optional(),
   remoteProjectId: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
 });
@@ -33,6 +36,9 @@ export interface ProjectConfig {
   specOutputDir: string;
   planOutputDir?: string;
   verifyCommands?: string[];
+  uiVerifyCommand?: string;
+  uiScreenshotsDir?: string;
+  releaseCommand?: string;
   remoteProjectId?: string;
   model?: string;
 }
@@ -81,6 +87,8 @@ export interface BotConfig {
   larkBin: string;
   agyModel?: string;
   agyTurnTimeoutSec: number;
+  agyDevTimeoutSec: number;
+  agyIdleTimeoutSec: number;
   maxConcurrentAgyTurns: number;
   maxAutoFixRetries: number;
   progressEditIntervalMs: number;
@@ -98,7 +106,9 @@ export function loadBotConfig(env: NodeJS.ProcessEnv = process.env): BotConfig {
     agyBin: env.AGY_BIN?.trim() || "agy",
     larkBin: env.LARK_BIN?.trim() || "lark-cli",
     agyModel: env.AGY_MODEL?.trim() || undefined,
-    agyTurnTimeoutSec: parsePositiveInt(env.AGY_TURN_TIMEOUT_SEC, 300),
+    agyTurnTimeoutSec: parsePositiveInt(env.AGY_TURN_TIMEOUT_SEC, 600),
+    agyDevTimeoutSec: parsePositiveInt(env.AGY_DEV_TIMEOUT_SEC, 3600),
+    agyIdleTimeoutSec: parsePositiveInt(env.AGY_IDLE_TIMEOUT_SEC, 300),
     maxConcurrentAgyTurns: parsePositiveInt(env.MAX_CONCURRENT_AGY_TURNS, 2),
     maxAutoFixRetries: parsePositiveInt(env.MAX_AUTO_FIX_RETRIES, 2),
     progressEditIntervalMs: parsePositiveInt(env.PROGRESS_EDIT_INTERVAL_MS, 3000),

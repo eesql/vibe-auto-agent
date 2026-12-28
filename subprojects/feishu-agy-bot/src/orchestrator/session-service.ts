@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { AgyCliRunner } from "../agy/cli-runner.js";
@@ -34,6 +35,8 @@ import {
   buildPrCreatedCard,
   buildProjectSelectCard,
   buildSpecReviewCard,
+  CARD_PREVIEW_MAX_BYTES,
+  splitMarkdownChunks,
   type FeishuTransport,
 } from "../feishu/transport.js";
 import { normalizeIncomingMessage } from "../intake/normalizer.js";
@@ -444,6 +447,7 @@ export class SessionService {
         attachmentDir: requirement.attachmentDir,
         workingDir,
         timeoutSec: this.config.agyTurnTimeoutSec,
+        idleTimeoutSec: this.config.agyIdleTimeoutSec,
         model: this.config.agyModel,
         onConversationId: (convId) => {
           this.store.updateSession(sessionId, {
@@ -522,6 +526,21 @@ export class SessionService {
       session.rootMessageId,
       reviewCard,
     );
+
+    if (
+      latestSpec.trim() &&
+      Buffer.byteLength(latestSpec, "utf8") > CARD_PREVIEW_MAX_BYTES - 1_500
+    ) {
+      const chunks = splitMarkdownChunks(latestSpec, 10_000, 4);
+      for (let i = 0; i < chunks.length; i += 1) {
+        await this.transport
+          .replyTextInThread(
+            session.rootMessageId,
+            `📄 [Spec 完整内容 ${i + 1}/${chunks.length}]\n\n${chunks[i]}`,
+          )
+          .catch(() => undefined);
+      }
+    }
 
     const currentBeforeWrite = this.store.getSession(sessionId);
     if (
@@ -622,6 +641,7 @@ export class SessionService {
         attachmentDir,
         workingDir,
         timeoutSec: this.config.agyTurnTimeoutSec,
+        idleTimeoutSec: this.config.agyIdleTimeoutSec,
         model: this.config.agyModel,
         onConversationId: (convId) => {
           this.store.updateSession(sessionId, {
@@ -700,6 +720,21 @@ export class SessionService {
       planCard,
     );
 
+    if (
+      latestPlan.trim() &&
+      Buffer.byteLength(latestPlan, "utf8") > CARD_PREVIEW_MAX_BYTES - 1_500
+    ) {
+      const chunks = splitMarkdownChunks(latestPlan, 10_000, 4);
+      for (let i = 0; i < chunks.length; i += 1) {
+        await this.transport
+          .replyTextInThread(
+            session.rootMessageId,
+            `📋 [开发计划完整内容 ${i + 1}/${chunks.length}]\n\n${chunks[i]}`,
+          )
+          .catch(() => undefined);
+      }
+    }
+
     const currentBeforeWrite = this.store.getSession(sessionId);
     if (
       !currentBeforeWrite ||
@@ -757,7 +792,9 @@ export class SessionService {
       path.join(this.config.runsDir, sessionId, "worktree");
 
     try {
-      if (!session.worktreePath) {
+      const existingWorktree =
+        Boolean(session.worktreePath) && fsSync.existsSync(worktreePath);
+      if (!existingWorktree) {
         await this.worktreeOps.createIsolatedWorktree({
           repoDir: project.repoDir,
           worktreePath,
@@ -782,13 +819,16 @@ export class SessionService {
         });
         devPrompt = `用户在开发验收阶段提出了以下修改要求，请在当前隔离 worktree 中直接修改并确保单测通过（严禁 git push）：\n${req.wrappedContext}`;
       } else {
-        devPrompt = buildDevImplementPrompt({
+        const basePrompt = buildDevImplementPrompt({
           project,
           specPath: session.confirmedSpecPath ?? "docs/superpowers/specs/spec.md",
           planPath: session.confirmedPlanPath ?? "docs/superpowers/plans/plan.md",
           specMarkdown: session.latestSpecMarkdown ?? "",
           planMarkdown: session.latestPlanMarkdown ?? "",
         });
+        devPrompt = existingWorktree
+          ? `${basePrompt}\n\n【断点续跑提示】当前隔离 worktree 已保留上一轮未完成的代码改动，请先用 git status / git diff 检视已有文件进度，直接从断点接着完成剩余 Task 与测试，不要推倒重写已完成部分。`
+          : basePrompt;
       }
 
       let currentConvId = session.agyConversationId;
@@ -801,7 +841,8 @@ export class SessionService {
             conversationId: currentConvId,
             executionMode: "auto",
             workingDir: worktreePath,
-            timeoutSec: this.config.agyTurnTimeoutSec,
+            timeoutSec: this.config.agyDevTimeoutSec,
+            idleTimeoutSec: this.config.agyIdleTimeoutSec,
             model: this.config.agyModel,
             onConversationId: (cid) => {
               currentConvId = cid;
@@ -956,6 +997,12 @@ export class SessionService {
         .editMessageText(
           progressMsg.messageId,
           `❌ [${project.name}] 自动开发/测试未通过：${errMsg}`,
+        )
+        .catch(() => undefined);
+      await this.transport
+        .replyTextInThread(
+          session.rootMessageId,
+          `❌ [${project.name}] 自动开发/测试中断：${errMsg}\n\n> 当前隔离 worktree 改动已保留，直接回复 \`/dev\` 或重新点击「🚀 开始自动开发」即可从断点续跑。`,
         )
         .catch(() => undefined);
     }
