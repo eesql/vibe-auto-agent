@@ -5,6 +5,7 @@ import type { ProjectConfig } from "../../src/config.js";
 import {
   AgyCliRunner,
   buildAgyArgs,
+  buildSanitizedAgyEnv,
   type AgySpawnProcess,
 } from "../../src/agy/cli-runner.js";
 import {
@@ -109,6 +110,19 @@ describe("Agy CLI Runner & Prompt Builder", () => {
     });
     expect(autoArgs[autoArgs.indexOf("--mode") + 1]).toBe("auto");
     expect(autoArgs).toContain("--sandbox");
+  });
+
+  it("preserves Linux D-Bus/XDG keyring env vars while stripping unrelated secrets", () => {
+    const env = buildSanitizedAgyEnv({
+      PATH: "/usr/bin",
+      HOME: "/home/ubuntu",
+      XDG_RUNTIME_DIR: "/run/user/1000",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
+      FEISHU_APP_SECRET: "secret-should-be-stripped",
+    });
+    expect(env.XDG_RUNTIME_DIR).toBe("/run/user/1000");
+    expect(env.DBUS_SESSION_BUS_ADDRESS).toBe("unix:path=/run/user/1000/bus");
+    expect(env.FEISHU_APP_SECRET).toBeUndefined();
   });
 
   it("streams init/step_update/result NDJSON and checks pre/post git status delta (Review Focus #2)", async () => {
