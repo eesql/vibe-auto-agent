@@ -4,7 +4,7 @@
 
 - **零公网入站端口**：全链路基于 `lark-cli event consume --as bot` WebSocket 出站长连接。
 - **双模式兼容**：一套代码同时支持本机/自管云主机（`executionTarget: "local"`）与 Google 官方云端 Agent（`executionTarget: "remote"` via `agy --remote-agent`）。
-- **多轮话题澄清**：飞书话题（`root_message_id`）与 Antigravity `conversation_id` 1:1 绑定，支持引用消息、合并转发聊天记录、截图附件与飞书文档链接展开，以及 Card 2.0 一键锁定落盘 Spec。
+- **多轮话题澄清与全闭环**：飞书话题（`root_message_id`）与 Antigravity `conversation_id` 1:1 绑定，支持引用消息、合并转发聊天记录、截图附件与飞书文档链接展开；Card 2.0 一键串联 **锁定 Spec → 生成/锁定开发计划（中文短摘要命名）→ 隔离 `git worktree` 自动编码/验证/独立只读审查 → 人工确认推送并创建 PR**（绝不触碰运行中的试用服务或直推 `main`）。
 
 详见技术评估报告：[docs/EVALUATION.md](./docs/EVALUATION.md)。
 

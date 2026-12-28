@@ -7,7 +7,10 @@
     "vibe-auto-agent": {
       "name": "Vibe Auto Agent",
       "repoDir": "/Users/murk/Code/gemini-workspace/vibe-auto-agent",
+      "baseBranch": "main",
       "specOutputDir": "docs/superpowers/specs",
+      "planOutputDir": "docs/superpowers/plans",
+      "verifyCommands": ["npm run typecheck", "npm test"],
       "executionTarget": "local"
     },
     "cloud-demo": {

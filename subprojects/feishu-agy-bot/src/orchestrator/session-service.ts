@@ -3,22 +3,35 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { AgyCliRunner } from "../agy/cli-runner.js";
 import {
+  buildAutoFixPrompt,
+  buildDevImplementPrompt,
   buildFollowUpPrompt,
+  buildIndependentReviewPrompt,
   buildInitialPlanPrompt,
   buildInitialSpecPrompt,
   buildPlanFollowUpPrompt,
   extractMarkdownHeadingSlug,
   parseAgyPlanReply,
   parseAgySpecReply,
+  parseReviewReply,
 } from "../agy/prompt-builder.js";
 import type { BotConfig, ProjectConfig, ProjectsRegistry } from "../config.js";
 import type { BotStore, SessionRecord } from "../db.js";
+import {
+  cleanupWorktree,
+  commitPushAndCreatePr,
+  createIsolatedWorktree,
+  inspectWorktreeChanges,
+  runVerifyCommands,
+} from "../dev/worktree-runner.js";
 import type { ParsedCardAction, ParsedImMessage } from "../feishu/event-parser.js";
 import {
   buildClosedSessionCard,
+  buildDevReviewCard,
   buildLockedPlanCard,
   buildLockedSpecCard,
   buildPlanReviewCard,
+  buildPrCreatedCard,
   buildProjectSelectCard,
   buildSpecReviewCard,
   type FeishuTransport,
@@ -52,6 +65,14 @@ class ConcurrencySemaphore {
   }
 }
 
+export interface WorktreeOps {
+  createIsolatedWorktree: typeof createIsolatedWorktree;
+  runVerifyCommands: typeof runVerifyCommands;
+  inspectWorktreeChanges: typeof inspectWorktreeChanges;
+  commitPushAndCreatePr: typeof commitPushAndCreatePr;
+  cleanupWorktree: typeof cleanupWorktree;
+}
+
 export interface SessionServiceDeps {
   config: BotConfig;
   registry: ProjectsRegistry;
@@ -59,6 +80,7 @@ export interface SessionServiceDeps {
   transport: FeishuTransport;
   agyRunner: AgyCliRunner;
   phase2Port?: Phase2ExecutorPort;
+  worktreeOps?: WorktreeOps;
   nowMs?: () => number;
   onError?: (err: unknown) => void;
 }
@@ -82,6 +104,17 @@ function sanitizeSlug(raw: string | undefined, fallback: string): string {
   return cleaned || fallback;
 }
 
+function sanitizeBranchToken(raw: string | undefined, fallback: string): string {
+  const ascii = (raw ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 24)
+    .replace(/-+$/g, "");
+  return ascii || fallback;
+}
+
 export class SessionService {
   private readonly config: BotConfig;
   private readonly registry: ProjectsRegistry;
@@ -89,6 +122,7 @@ export class SessionService {
   private readonly transport: FeishuTransport;
   private readonly agyRunner: AgyCliRunner;
   private readonly phase2Port: Phase2ExecutorPort;
+  private readonly worktreeOps: WorktreeOps;
   private readonly nowMs: () => number;
   private readonly onError: (err: unknown) => void;
   private readonly semaphore: ConcurrencySemaphore;
@@ -101,6 +135,13 @@ export class SessionService {
     this.transport = deps.transport;
     this.agyRunner = deps.agyRunner;
     this.phase2Port = deps.phase2Port ?? new NoopPhase2Executor();
+    this.worktreeOps = deps.worktreeOps ?? {
+      createIsolatedWorktree,
+      runVerifyCommands,
+      inspectWorktreeChanges,
+      commitPushAndCreatePr,
+      cleanupWorktree,
+    };
     this.nowMs = deps.nowMs ?? (() => Date.now());
     this.onError =
       deps.onError ??
@@ -283,9 +324,28 @@ export class SessionService {
       return;
     }
 
+    if (session.status === "PLAN_CONFIRMED" && /^\/dev(?:\s|$)/i.test(trimmed)) {
+      this.enqueueForSession(session.sessionId, () =>
+        this.executeDevPipeline(session.sessionId),
+      );
+      return;
+    }
+
+    if (session.status === "DEV_WAITING_PR") {
+      this.enqueueForSession(session.sessionId, () =>
+        this.executeDevPipeline(session.sessionId, msg),
+      );
+      return;
+    }
+
+    if (session.status === "DEV_RUNNING") {
+      return;
+    }
+
     if (
       session.status === "SPEC_CONFIRMED" ||
       session.status === "PLAN_CONFIRMED" ||
+      session.status === "PR_CREATED" ||
       session.status === "CLOSED"
     ) {
       if (!/^\/reopen(?:\s|$)/i.test(trimmed)) {
@@ -658,13 +718,261 @@ export class SessionService {
     });
   }
 
+  private async executeDevPipeline(
+    sessionId: string,
+    followUpMsg?: ParsedImMessage,
+  ): Promise<void> {
+    const session = this.store.getSession(sessionId);
+    if (!session || !session.projectSlug) return;
+    const project = this.registry.projects[session.projectSlug];
+    if (!project) return;
+
+    if (project.executionTarget !== "local" || !project.repoDir) {
+      await this.transport
+        .replyTextInThread(
+          session.rootMessageId,
+          "⚠️ 自动开发与隔离 worktree 当前仅支持 `executionTarget: \"local\"` 本地/云主机仓库。",
+        )
+        .catch(() => undefined);
+      return;
+    }
+
+    const prevStatus = session.status;
+    this.store.updateSession(sessionId, {
+      status: "DEV_RUNNING",
+      updatedAtMs: this.nowMs(),
+    });
+
+    const progressMsg = await this.transport.replyTextInThread(
+      session.rootMessageId,
+      `🚀 [${project.name}] 正在准备隔离 git worktree 并启动自动开发与测试...`,
+    );
+
+    const shortId = sessionId.slice(0, 8);
+    const branchName =
+      session.branchName ??
+      `bot/${sanitizeBranchToken(session.topicSlug, "task")}-${shortId}`;
+    const worktreePath =
+      session.worktreePath ??
+      path.join(this.config.runsDir, sessionId, "worktree");
+
+    try {
+      if (!session.worktreePath) {
+        await this.worktreeOps.createIsolatedWorktree({
+          repoDir: project.repoDir,
+          worktreePath,
+          branchName,
+          baseBranch: project.baseBranch ?? "main",
+        });
+        this.store.updateSession(sessionId, {
+          worktreePath,
+          branchName,
+          updatedAtMs: this.nowMs(),
+        });
+      }
+
+      let devPrompt: string;
+      if (followUpMsg) {
+        const req = await normalizeIncomingMessage({
+          message: followUpMsg,
+          sessionId,
+          runsDir: this.config.runsDir,
+          transport: this.transport,
+          includeQuotedParent: false,
+        });
+        devPrompt = `用户在开发验收阶段提出了以下修改要求，请在当前隔离 worktree 中直接修改并确保单测通过（严禁 git push）：\n${req.wrappedContext}`;
+      } else {
+        devPrompt = buildDevImplementPrompt({
+          project,
+          specPath: session.confirmedSpecPath ?? "docs/superpowers/specs/spec.md",
+          planPath: session.confirmedPlanPath ?? "docs/superpowers/plans/plan.md",
+          specMarkdown: session.latestSpecMarkdown ?? "",
+          planMarkdown: session.latestPlanMarkdown ?? "",
+        });
+      }
+
+      let currentConvId = session.agyConversationId;
+      const runDevTurn = async (prompt: string, label: string) => {
+        let lastEditMs = 0;
+        return this.semaphore.run(() =>
+          this.agyRunner.runTurn({
+            project,
+            prompt,
+            conversationId: currentConvId,
+            executionMode: "auto",
+            workingDir: worktreePath,
+            timeoutSec: this.config.agyTurnTimeoutSec,
+            model: this.config.agyModel,
+            onConversationId: (cid) => {
+              currentConvId = cid;
+              this.store.updateSession(sessionId, {
+                agyConversationId: cid,
+                updatedAtMs: this.nowMs(),
+              });
+            },
+            onProgress: (toolName) => {
+              const now = this.nowMs();
+              if (now - lastEditMs >= this.config.progressEditIntervalMs) {
+                lastEditMs = now;
+                void this.transport
+                  .editMessageText(
+                    progressMsg.messageId,
+                    `🛠️ [${project.name}] ${label}（最近步骤：${toolName}）...`,
+                  )
+                  .catch(() => undefined);
+              }
+            },
+          }),
+        );
+      };
+
+      const implResult = await runDevTurn(devPrompt, "正在隔离分支编码");
+      if (!implResult.ok) {
+        throw new Error(`自动编码失败：${implResult.error ?? "未知错误"}`);
+      }
+
+      const commands = project.verifyCommands ?? [];
+      let verifySummary = "- (未配置 verifyCommands，已跳过自动验证)";
+      if (commands.length > 0) {
+        let attempt = 0;
+        let verifyRes = await this.worktreeOps.runVerifyCommands({
+          cwd: worktreePath,
+          commands,
+        });
+
+        while (!verifyRes.passed && attempt < this.config.maxAutoFixRetries) {
+          attempt += 1;
+          const failed = verifyRes.results[verifyRes.results.length - 1];
+          const failureText = `命令：${failed.command}\n退出码：${failed.exitCode}\n输出尾部：\n${failed.outputTail}`;
+          await this.transport
+            .editMessageText(
+              progressMsg.messageId,
+              `🔧 [${project.name}] 验证命令失败，正在进行第 ${attempt}/${this.config.maxAutoFixRetries} 轮自动修复...`,
+            )
+            .catch(() => undefined);
+
+          const fixRes = await runDevTurn(
+            buildAutoFixPrompt({
+              failuresSummary: failureText,
+              attempt,
+              maxAttempts: this.config.maxAutoFixRetries,
+            }),
+            `自动修复第 ${attempt} 轮`,
+          );
+          if (!fixRes.ok) {
+            throw new Error(`自动修复失败：${fixRes.error ?? "未知错误"}`);
+          }
+          verifyRes = await this.worktreeOps.runVerifyCommands({
+            cwd: worktreePath,
+            commands,
+          });
+        }
+
+        verifySummary = verifyRes.results
+          .map(
+            (r) =>
+              `- ${r.exitCode === 0 ? "✅" : "❌"} \`${r.command}\` (exit=${r.exitCode}, ${(r.durationMs / 1000).toFixed(1)}s)`,
+          )
+          .join("\n");
+
+        if (!verifyRes.passed) {
+          const lastFailed = verifyRes.results[verifyRes.results.length - 1];
+          throw new Error(
+            `验证命令在 ${this.config.maxAutoFixRetries} 轮自动修复后仍失败（${lastFailed.command}）：\n${lastFailed.outputTail.slice(-600)}`,
+          );
+        }
+      }
+
+      const changes = await this.worktreeOps.inspectWorktreeChanges(worktreePath);
+      await this.transport
+        .editMessageText(
+          progressMsg.messageId,
+          `🔍 [${project.name}] 验证全部通过，正在执行独立只读代码审查...`,
+        )
+        .catch(() => undefined);
+
+      // Independent fresh-context read-only review (NO conversationId, mode="plan")
+      const reviewTurn = await this.semaphore.run(() =>
+        this.agyRunner.runTurn({
+          project,
+          prompt: buildIndependentReviewPrompt({
+            project,
+            specMarkdown: session.latestSpecMarkdown ?? "",
+            changedFiles: changes.changedFiles,
+            diffStat: changes.diffStat,
+          }),
+          conversationId: undefined,
+          executionMode: "plan",
+          workingDir: worktreePath,
+          timeoutSec: this.config.agyTurnTimeoutSec,
+          model: this.config.agyModel,
+        }),
+      );
+
+      const parsedReview = reviewTurn.ok
+        ? parseReviewReply(reviewTurn.response)
+        : {
+            approved: false,
+            summary: `独立审查调用异常：${reviewTurn.error ?? "未知错误"}`,
+            findings: ["请人工复核 diff 后再决定是否创建 PR。"],
+          };
+
+      await this.transport
+        .editMessageText(
+          progressMsg.messageId,
+          `✅ [${project.name}] 隔离开发、测试与独立审查已完成，请验收后决定是否提 PR。`,
+        )
+        .catch(() => undefined);
+
+      const cardSent = await this.transport.replyCardInThread(
+        session.rootMessageId,
+        buildDevReviewCard({
+          sessionId,
+          projectName: project.name,
+          branchName,
+          changedFiles: changes.changedFiles,
+          verifySummary,
+          reviewApproved: parsedReview.approved,
+          reviewSummary: parsedReview.summary,
+          reviewFindings: parsedReview.findings,
+        }),
+      );
+
+      this.store.updateSession(sessionId, {
+        status: "DEV_WAITING_PR",
+        worktreePath,
+        branchName,
+        latestDevSummary: `${parsedReview.summary}\n${verifySummary}`,
+        activeCardMessageId: cardSent.messageId,
+        updatedAtMs: this.nowMs(),
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.store.updateSession(sessionId, {
+        status: prevStatus === "DEV_WAITING_PR" ? "DEV_WAITING_PR" : "PLAN_CONFIRMED",
+        updatedAtMs: this.nowMs(),
+      });
+      await this.transport
+        .editMessageText(
+          progressMsg.messageId,
+          `❌ [${project.name}] 自动开发/测试未通过：${errMsg}`,
+        )
+        .catch(() => undefined);
+    }
+  }
+
   private isCardOperatorAllowed(
     actionKind: string,
     operatorId: string,
     session: SessionRecord,
   ): boolean {
     if (!operatorId) return false;
-    if (actionKind === "confirm_spec" || actionKind === "confirm_plan") {
+    if (
+      actionKind === "confirm_spec" ||
+      actionKind === "confirm_plan" ||
+      actionKind === "start_dev" ||
+      actionKind === "create_pr"
+    ) {
       if (this.config.allowedUserIds.length > 0) {
         return this.config.allowedUserIds.includes(operatorId);
       }
@@ -729,14 +1037,22 @@ export class SessionService {
       if (
         session.status === "SPEC_CONFIRMED" ||
         session.status === "PLAN_CONFIRMED" ||
+        session.status === "PR_CREATED" ||
         session.status === "CLOSED"
       ) {
         return;
       }
-      const projectName =
-        (session.projectSlug && this.registry.projects[session.projectSlug]?.name) ||
-        session.projectSlug ||
-        "未绑定项目";
+      const project =
+        session.projectSlug ? this.registry.projects[session.projectSlug] : undefined;
+      if (session.worktreePath && project?.repoDir) {
+        await this.worktreeOps
+          .cleanupWorktree({
+            repoDir: project.repoDir,
+            worktreePath: session.worktreePath,
+          })
+          .catch((err) => this.onError(err));
+      }
+      const projectName = project?.name || session.projectSlug || "未绑定项目";
       this.store.updateSession(sessionId, {
         status: "CLOSED",
         updatedAtMs: this.nowMs(),
@@ -943,6 +1259,93 @@ export class SessionService {
         confirmedAtMs: now,
       };
       await this.phase2Port.onPlanConfirmed?.(planHandoff);
+      return;
+    }
+
+    if (actionKind === "start_dev") {
+      if (session.status !== "PLAN_CONFIRMED") {
+        return;
+      }
+      this.enqueueForSession(sessionId, () =>
+        this.executeDevPipeline(sessionId),
+      );
+      return;
+    }
+
+    if (actionKind === "create_pr") {
+      if (session.status !== "DEV_WAITING_PR") {
+        return;
+      }
+      if (!session.worktreePath || !session.branchName || !session.projectSlug) {
+        return;
+      }
+      const project = this.registry.projects[session.projectSlug];
+      if (!project) return;
+
+      const titleSlug =
+        session.topicSlug ??
+        extractMarkdownHeadingSlug(session.latestSpecMarkdown) ??
+        session.branchName;
+      const prTitle = `feat: ${titleSlug}`;
+      const prBody = [
+        `由 \`feishu-agy-bot\` 自动开发并通过验证与独立审查后创建。`,
+        session.confirmedSpecPath ? `- Spec: \`${session.confirmedSpecPath}\`` : "",
+        session.confirmedPlanPath ? `- Plan: \`${session.confirmedPlanPath}\`` : "",
+        session.latestDevSummary ? `\n### 验收摘要\n${session.latestDevSummary}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      try {
+        const published = await this.worktreeOps.commitPushAndCreatePr({
+          worktreePath: session.worktreePath,
+          branchName: session.branchName,
+          baseBranch: project.baseBranch ?? "main",
+          commitMessage: prTitle,
+          prTitle,
+          prBody,
+        });
+
+        this.store.updateSession(sessionId, {
+          status: "PR_CREATED",
+          prUrl: published.prUrl,
+          updatedAtMs: this.nowMs(),
+        });
+
+        if (action.token) {
+          try {
+            await this.transport.updateCardByToken(
+              action.token,
+              buildPrCreatedCard({
+                sessionId,
+                projectName: project.name,
+                branchName: session.branchName,
+                commitSha: published.commitSha,
+                prUrl: published.prUrl,
+                specPath: session.confirmedSpecPath,
+                planPath: session.confirmedPlanPath,
+                confirmedByOpenId: action.operatorId,
+              }),
+            );
+          } catch (err) {
+            this.onError(err);
+            await this.transport
+              .replyTextInThread(
+                session.rootMessageId,
+                `🎉 PR 已创建：${published.prUrl}（分支 \`${session.branchName}\`）`,
+              )
+              .catch(() => undefined);
+          }
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        await this.transport
+          .replyTextInThread(
+            session.rootMessageId,
+            `❌ 推送或创建 PR 失败：${errMsg}`,
+          )
+          .catch(() => undefined);
+      }
     }
   }
 }

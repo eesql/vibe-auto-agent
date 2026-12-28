@@ -565,4 +565,170 @@ describe("SessionService Orchestrator", () => {
     expect(planHandoffs).toHaveLength(1);
     h.store.close();
   });
+
+  it("runs Phase 2 isolated worktree dev -> auto-fix retry -> fresh-context read-only review -> gated PR creation", async () => {
+    let agyStep = 0;
+    const h = createHarness({
+      agyRunTurn: async (req) => {
+        agyStep += 1;
+        if (agyStep === 1) {
+          req.onConversationId?.("conv-p2");
+          return {
+            ok: true,
+            conversationId: "conv-p2",
+            response: "Spec\n<spec_markdown>\n<!-- slug: timepoint-edit -->\n# 时序行编辑\n</spec_markdown>",
+            durationMs: 10,
+            unexpectedDirtyFiles: [],
+          };
+        }
+        if (agyStep === 2) {
+          return {
+            ok: true,
+            conversationId: req.conversationId,
+            response: "Plan\n<plan_markdown>\n# 时序行编辑计划\n### Task 1\n</plan_markdown>",
+            durationMs: 10,
+            unexpectedDirtyFiles: [],
+          };
+        }
+        if (agyStep === 3 || agyStep === 4) {
+          return {
+            ok: true,
+            conversationId: req.conversationId,
+            response: agyStep === 3 ? "实现完成" : "已修复单测错误",
+            durationMs: 15,
+            unexpectedDirtyFiles: [],
+          };
+        }
+        // Step 5: fresh-context independent review
+        return {
+          ok: true,
+          conversationId: "conv-review-fresh",
+          response:
+            '<review_json>{"approved":true,"summary":"实现干净，单测覆盖完整","findings":[]}</review_json>',
+          durationMs: 8,
+          unexpectedDirtyFiles: [],
+        };
+      },
+    });
+
+    const createWorktree = vi.fn(async (opts: { worktreePath: string; branchName: string }) => ({
+      worktreePath: opts.worktreePath,
+      branchName: opts.branchName,
+    }));
+    let verifyAttempt = 0;
+    const runVerify = vi.fn(async () => {
+      verifyAttempt += 1;
+      if (verifyAttempt === 1) {
+        return {
+          passed: false,
+          results: [{ command: "npm test", exitCode: 1, outputTail: "AssertionError", durationMs: 5 }],
+        };
+      }
+      return {
+        passed: true,
+        results: [{ command: "npm test", exitCode: 0, outputTail: "all passed", durationMs: 5 }],
+      };
+    });
+    const inspectChanges = vi.fn(async () => ({
+      changedFiles: ["src/timepoints.ts", "tests/timepoints.test.ts"],
+      diffStat: "2 files changed",
+    }));
+    const publishPr = vi.fn(async () => ({
+      commitSha: "deadbeef1234",
+      prUrl: "https://github.com/org/bio-workbench/pull/88",
+    }));
+    const cleanupWt = vi.fn(async () => undefined);
+
+    // Attach injectable Phase 2 worktree ops + verifyCommands
+    const project = (h.service as unknown as { registry: ProjectsRegistry }).registry.projects["local-app"];
+    project.verifyCommands = ["npm test"];
+    project.baseBranch = "main";
+    (h.service as unknown as { worktreeOps: unknown }).worktreeOps = {
+      createIsolatedWorktree: createWorktree,
+      runVerifyCommands: runVerify,
+      inspectWorktreeChanges: inspectChanges,
+      commitPushAndCreatePr: publishPr,
+      cleanupWorktree: cleanupWt,
+    };
+
+    // 1. Spec -> lock -> Plan -> lock
+    await h.service.handleMessage(makeMsg({ messageId: "om_p2_1", content: "支持时序行编辑" }));
+    await h.service.drain();
+    const sess = h.store.findSessionByRootMessage("om_p2_1")!;
+    await h.service.handleCardAction({
+      eventId: "ev_p2_spec",
+      operatorId: "ou_eric",
+      chatId: "oc_p2p_eric",
+      messageId: sess.activeCardMessageId!,
+      token: "t1",
+      actionTag: "button",
+      actionValue: { sessionId: sess.sessionId, action: "confirm_spec" },
+      raw: {},
+    });
+    await h.service.handleCardAction({
+      eventId: "ev_p2_gen_plan",
+      operatorId: "ou_eric",
+      chatId: "oc_p2p_eric",
+      messageId: sess.activeCardMessageId!,
+      token: "t2",
+      actionTag: "button",
+      actionValue: { sessionId: sess.sessionId, action: "generate_plan" },
+      raw: {},
+    });
+    await h.service.drain();
+    await h.service.handleCardAction({
+      eventId: "ev_p2_lock_plan",
+      operatorId: "ou_eric",
+      chatId: "oc_p2p_eric",
+      messageId: h.store.getSession(sess.sessionId)!.activeCardMessageId!,
+      token: "t3",
+      actionTag: "button",
+      actionValue: { sessionId: sess.sessionId, action: "confirm_plan" },
+      raw: {},
+    });
+    expect(h.store.getSession(sess.sessionId)?.status).toBe("PLAN_CONFIRMED");
+
+    // 2. Click start_dev -> runs worktree implement + 1 auto-fix retry + fresh-context read-only review
+    await h.service.handleCardAction({
+      eventId: "ev_p2_start_dev",
+      operatorId: "ou_eric",
+      chatId: "oc_p2p_eric",
+      messageId: h.store.getSession(sess.sessionId)!.activeCardMessageId!,
+      token: "t4",
+      actionTag: "button",
+      actionValue: { sessionId: sess.sessionId, action: "start_dev" },
+      raw: {},
+    });
+    await h.service.drain();
+
+    expect(createWorktree).toHaveBeenCalledTimes(1);
+    expect(runVerify).toHaveBeenCalledTimes(2);
+    // Call 3 (implement) & 4 (auto-fix) used mode="auto" + conv-p2; Call 5 (review) used fresh context (no conversationId) + mode="plan"
+    expect(h.agyCalls[2].executionMode).toBe("auto");
+    expect(h.agyCalls[2].conversationId).toBe("conv-p2");
+    expect(h.agyCalls[3].executionMode).toBe("auto");
+    expect(h.agyCalls[4].executionMode).toBe("plan");
+    expect(h.agyCalls[4].conversationId).toBeUndefined();
+    expect(h.store.getSession(sess.sessionId)?.status).toBe("DEV_WAITING_PR");
+
+    // 3. Click create_pr -> pushes branch & creates PR
+    await h.service.handleCardAction({
+      eventId: "ev_p2_create_pr",
+      operatorId: "ou_eric",
+      chatId: "oc_p2p_eric",
+      messageId: h.store.getSession(sess.sessionId)!.activeCardMessageId!,
+      token: "t5",
+      actionTag: "button",
+      actionValue: { sessionId: sess.sessionId, action: "create_pr" },
+      raw: {},
+    });
+    expect(publishPr).toHaveBeenCalledTimes(1);
+    const doneSess = h.store.getSession(sess.sessionId)!;
+    expect(doneSess.status).toBe("PR_CREATED");
+    expect(doneSess.prUrl).toBe("https://github.com/org/bio-workbench/pull/88");
+    expect(JSON.stringify(h.updatedCards[h.updatedCards.length - 1].card)).toContain(
+      "https://github.com/org/bio-workbench/pull/88",
+    );
+    h.store.close();
+  });
 });
