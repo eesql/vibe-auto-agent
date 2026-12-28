@@ -211,11 +211,24 @@ export async function commitPushAndCreatePr(opts: {
   );
   if (statusOut.length > 0) {
     await runGitOrThrow(opts.worktreePath, ["add", "-A"], execFn);
-    await runGitOrThrow(
+    // Never commit worktree-local dependency symlinks or transient UI screenshots
+    await execFn(
+      "git",
+      ["reset", "HEAD", "--", "node_modules", ".ui-screenshots"],
       opts.worktreePath,
-      ["commit", "-m", opts.commitMessage],
-      execFn,
     );
+    const stagedDiff = await execFn(
+      "git",
+      ["diff", "--cached", "--quiet"],
+      opts.worktreePath,
+    );
+    if (stagedDiff.exitCode !== 0) {
+      await runGitOrThrow(
+        opts.worktreePath,
+        ["commit", "-m", opts.commitMessage],
+        execFn,
+      );
+    }
   }
 
   const commitSha = await runGitOrThrow(
