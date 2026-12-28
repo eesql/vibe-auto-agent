@@ -112,16 +112,18 @@ describe("Agy CLI Runner & Prompt Builder", () => {
     expect(autoArgs).toContain("--sandbox");
   });
 
-  it("preserves Linux D-Bus/XDG keyring env vars while stripping unrelated secrets", () => {
+  it("preserves Linux D-Bus/XDG/SSH headless auth env vars while stripping unrelated secrets", () => {
     const env = buildSanitizedAgyEnv({
       PATH: "/usr/bin",
       HOME: "/home/ubuntu",
       XDG_RUNTIME_DIR: "/run/user/1000",
       DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
+      SSH_CONNECTION: "127.0.0.1 1 127.0.0.1 22",
       FEISHU_APP_SECRET: "secret-should-be-stripped",
     });
     expect(env.XDG_RUNTIME_DIR).toBe("/run/user/1000");
     expect(env.DBUS_SESSION_BUS_ADDRESS).toBe("unix:path=/run/user/1000/bus");
+    expect(env.SSH_CONNECTION).toBe("127.0.0.1 1 127.0.0.1 22");
     expect(env.FEISHU_APP_SECRET).toBeUndefined();
   });
 
