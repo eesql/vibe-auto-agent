@@ -76,10 +76,17 @@ describe("Agy CLI Runner & Prompt Builder", () => {
       "-p",
       "Evaluate req",
       "--mode",
-      "plan",
+      "auto",
       "--sandbox",
       "--output-format",
       "stream-json",
+      "--settings",
+      JSON.stringify({
+        permissions: {
+          allow: ["command(*)"],
+          deny: ["write_file", "edit_file"],
+        },
+      }),
       "--conversation",
       "conv-1",
       "--add-dir",
@@ -110,6 +117,35 @@ describe("Agy CLI Runner & Prompt Builder", () => {
     });
     expect(autoArgs[autoArgs.indexOf("--mode") + 1]).toBe("auto");
     expect(autoArgs).toContain("--sandbox");
+    expect(autoArgs).toContain("--dangerously-skip-permissions");
+    expect(autoArgs).not.toContain("--settings");
+  });
+
+  it("treats empty agy SUCCESS response with denied_actions as failure", async () => {
+    const runner = new AgyCliRunner({
+      spawnFn: vi.fn(() =>
+        createFakeAgyProc([
+          JSON.stringify({
+            event: "result",
+            result: {
+              conversation_id: "conv-denied",
+              status: "SUCCESS",
+              response: "",
+              denied_actions: [{ action: "command", display_name: "Bash" }],
+            },
+          }),
+        ]),
+      ),
+      gitStatusFn: vi.fn().mockResolvedValue([]),
+    });
+    const res = await runner.runTurn({
+      project: localProject,
+      prompt: "Evaluate",
+      workingDir: "/tmp/demo-repo",
+      timeoutSec: 60,
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("Bash");
   });
 
   it("preserves Linux D-Bus/XDG/SSH headless auth env vars while stripping unrelated secrets", () => {

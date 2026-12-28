@@ -87,17 +87,30 @@ export function buildSanitizedAgyEnv(
   return env;
 }
 
+const READONLY_HEADLESS_SETTINGS = JSON.stringify({
+  permissions: {
+    allow: ["command(*)"],
+    deny: ["write_file", "edit_file"],
+  },
+});
+
 export function buildAgyArgs(req: AgyTurnRequest): string[] {
   const mode = req.executionMode ?? "plan";
   const args = [
     "-p",
     req.prompt,
     "--mode",
-    mode,
+    "auto",
     "--sandbox",
     "--output-format",
     "stream-json",
   ];
+
+  if (mode === "plan") {
+    args.push("--settings", READONLY_HEADLESS_SETTINGS);
+  } else {
+    args.push("--dangerously-skip-permissions");
+  }
 
   if (req.conversationId) {
     args.push("--conversation", req.conversationId);
@@ -199,6 +212,7 @@ export class AgyCliRunner {
       let finalResponse: string | undefined;
       let finalStatus: string | undefined;
       let finalError: string | undefined;
+      let deniedActions: string[] = [];
       let usage: Record<string, unknown> | undefined;
       let timedOut = false;
       let settled = false;
@@ -275,6 +289,17 @@ export class AgyCliRunner {
           if (typeof nestedResult.error === "string") {
             finalError = nestedResult.error;
           }
+          if (Array.isArray(nestedResult.denied_actions)) {
+            deniedActions = nestedResult.denied_actions
+              .map((item) => {
+                if (item && typeof item === "object") {
+                  const rec = item as Record<string, unknown>;
+                  return String(rec.display_name ?? rec.action ?? "unknown");
+                }
+                return String(item);
+              })
+              .filter(Boolean);
+          }
           if (nestedResult.usage && typeof nestedResult.usage === "object") {
             usage = nestedResult.usage as Record<string, unknown>;
           }
@@ -312,7 +337,8 @@ export class AgyCliRunner {
           !spawnErr &&
           !timedOut &&
           exitCode === 0 &&
-          (finalStatus === undefined || finalStatus === "SUCCESS");
+          (finalStatus === undefined || finalStatus === "SUCCESS") &&
+          response.length > 0;
 
         let error: string | undefined;
         if (spawnErr) {
@@ -320,8 +346,17 @@ export class AgyCliRunner {
         } else if (timedOut) {
           error = `agy turn timed out after ${req.timeoutSec}s`;
         } else if (!statusOk) {
+          const deniedMsg =
+            deniedActions.length > 0
+              ? `agy aborted due to denied headless tool permissions: ${deniedActions.join(", ")}`
+              : undefined;
           error = redactSecrets(
-            finalError || stderrBuf.trim() || `agy exited with code ${String(exitCode)}`,
+            finalError ||
+              deniedMsg ||
+              stderrBuf.trim() ||
+              (response.length === 0
+                ? "agy returned an empty response"
+                : `agy exited with code ${String(exitCode)}`),
           );
         }
 
