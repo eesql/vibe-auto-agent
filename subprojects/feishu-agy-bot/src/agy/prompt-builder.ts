@@ -232,3 +232,28 @@ export function parseReviewReply(responseText: string): ParsedReviewReply {
     findings: ["Reviewer 未输出标准 <review_json> 结构，请人工复核 diff。"],
   };
 }
+
+export function buildReleasePrompt(opts: {
+  project: ProjectConfig;
+  targetEnv: "dev" | "online";
+  currentVersion?: string;
+  currentBranch?: string;
+  latestTag?: string;
+  extraNote?: string;
+}): string {
+  return [
+    `用户已在飞书卡片中显式确认执行项目「${opts.project.name}」（slug: ${opts.project.slug}）的 **${opts.targetEnv}** 发布流程。`,
+    `当前仓库状态：branch=${opts.currentBranch ?? "unknown"}, package.json version=${opts.currentVersion ?? "unknown"}, latestTag=${opts.latestTag ?? "none"}。`,
+    opts.extraNote ? `用户附带的发布说明：${opts.extraNote}` : "",
+    `请严格遵循当前仓库根目录 \`AGENTS.md\`（特别是版本号、Git 双远端/Tag 与 Release Note 规范）执行 **${opts.targetEnv}** 发布：`,
+    `1. 先确认工作区干净且全量离线质量门禁（如 lint / build:prod / test）全部通过，如有未通过项立即中止并报告原因。`,
+    `2. 严禁执行 \`git push --force\`。`,
+    `3. 仅执行 **${opts.targetEnv}** 环境对应的步骤：`,
+    opts.targetEnv === "dev"
+      ? `   - 按规范推送到 dev 对应分支并打 \`-dev.N\` Tag（不触发 online 正式发布、不生成 online Release Note）。`
+      : `   - 按规范执行 online 发布、等待发布状态完成、回拉对齐远端指针、打正式 \`vX.Y.Z\` Tag，并在飞书目录生成对应的 \`[online]\` Release Note。`,
+    `4. 完成后输出简明中文发布报告：最终版本号、Git Tag、发布状态/Release ID，以及飞书 Release Note 链接（如有）。`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}

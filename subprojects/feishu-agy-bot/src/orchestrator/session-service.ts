@@ -11,6 +11,7 @@ import {
   buildInitialPlanPrompt,
   buildInitialSpecPrompt,
   buildPlanFollowUpPrompt,
+  buildReleasePrompt,
   extractMarkdownHeadingSlug,
   parseAgyPlanReply,
   parseAgySpecReply,
@@ -22,7 +23,9 @@ import {
   cleanupWorktree,
   commitPushAndCreatePr,
   createIsolatedWorktree,
+  inspectRepoReleaseContext,
   inspectWorktreeChanges,
+  runUiVerification,
   runVerifyCommands,
 } from "../dev/worktree-runner.js";
 import type { ParsedCardAction, ParsedImMessage } from "../feishu/event-parser.js";
@@ -34,6 +37,8 @@ import {
   buildPlanReviewCard,
   buildPrCreatedCard,
   buildProjectSelectCard,
+  buildReleaseConfirmCard,
+  buildReleaseResultCard,
   buildSpecReviewCard,
   CARD_PREVIEW_MAX_BYTES,
   splitMarkdownChunks,
@@ -74,6 +79,8 @@ export interface WorktreeOps {
   inspectWorktreeChanges: typeof inspectWorktreeChanges;
   commitPushAndCreatePr: typeof commitPushAndCreatePr;
   cleanupWorktree: typeof cleanupWorktree;
+  runUiVerification?: typeof runUiVerification;
+  inspectRepoReleaseContext?: typeof inspectRepoReleaseContext;
 }
 
 export interface SessionServiceDeps {
@@ -144,6 +151,8 @@ export class SessionService {
       inspectWorktreeChanges,
       commitPushAndCreatePr,
       cleanupWorktree,
+      runUiVerification,
+      inspectRepoReleaseContext,
     };
     this.nowMs = deps.nowMs ?? (() => Date.now());
     this.onError =
@@ -264,6 +273,49 @@ export class SessionService {
     }
 
     if (msg.chatType === "group" && !this.isGroupRootTriggered(msg)) {
+      return;
+    }
+
+    const rootText = msg.content.trim();
+    if (/^\/help(?:\s|$)/i.test(rootText)) {
+      const projectList = Object.values(this.registry.projects)
+        .map((p) => `- \`${p.slug}\`（${p.name}）${p.slug === this.registry.defaultProject ? " [默认]" : ""}`)
+        .join("\n");
+      await this.transport.replyTextInThread(
+        msg.messageId,
+        [
+          `🤖 **Feishu Antigravity Bot 使用指南**`,
+          `- **提需求**：直接发文字/图片/引用/合并转发/飞书文档链接即可启动 Spec 评估（多项目可用 \`#项目slug\` 或 \`/repo slug\` 指定）。`,
+          `- **完整链路**：Spec 评估 → 锁定 Spec → \`/plan\` 生成开发计划 → 锁定 Plan → \`/dev\` 隔离分支自动开发 + 门禁测试 + 独立审查 → 确认推送创建 PR。`,
+          `- **会话指令**：话题内 \`//\` 开头视为旁白忽略；\`/reopen\` 重新激活已锁定 Spec/Plan；\`/projects\` 查看项目列表。`,
+          `- **手动发布**：\`/release dev\` 或 \`/release online\`（仅人工触发 + 二次卡片确认，严格按仓库 \`AGENTS.md\` 执行版本号/Tag/Release Note）。`,
+          ``,
+          `**已配置项目**：`,
+          projectList || "- (无)",
+        ].join("\n"),
+      );
+      return;
+    }
+
+    if (/^\/projects?(?:\s|$)/i.test(rootText)) {
+      const lines = Object.values(this.registry.projects).map(
+        (p) =>
+          `- \`${p.slug}\` · **${p.name}** (${p.executionTarget}${p.slug === this.registry.defaultProject ? " · 默认" : ""})`,
+      );
+      await this.transport.replyTextInThread(
+        msg.messageId,
+        `**可用项目列表**：\n${lines.join("\n") || "- (无)"}`,
+      );
+      return;
+    }
+
+    const releaseMatch = rootText.match(/^\/release\s+(dev|online)(?:\s+([\s\S]*))?$/i);
+    if (releaseMatch) {
+      await this.handleReleaseRequest(
+        msg,
+        releaseMatch[1].toLowerCase() as "dev" | "online",
+        (releaseMatch[2] ?? "").trim() || undefined,
+      );
       return;
     }
 
@@ -924,6 +976,26 @@ export class SessionService {
         }
       }
 
+      let uiScreenshots: string[] = [];
+      let uiPassed = true;
+      if (project.uiVerifyCommand) {
+        await this.transport
+          .editMessageText(
+            progressMsg.messageId,
+            `🖥️ [${project.name}] 代码门禁通过，正在执行无头浏览器 UI 验收...`,
+          )
+          .catch(() => undefined);
+        const uiRunner = this.worktreeOps.runUiVerification ?? runUiVerification;
+        const uiRes = await uiRunner({
+          cwd: worktreePath,
+          command: project.uiVerifyCommand,
+          screenshotsDir: project.uiScreenshotsDir,
+        });
+        uiPassed = uiRes.passed;
+        uiScreenshots = uiRes.screenshotPaths;
+        verifySummary += `\n${uiRes.passed ? "✅" : "⚠️"} UI 验收 (\`${project.uiVerifyCommand}\`, exit=${uiRes.exitCode}, 截图 ${uiRes.screenshotPaths.length} 张)`;
+      }
+
       const changes = await this.worktreeOps.inspectWorktreeChanges(worktreePath);
       await this.transport
         .editMessageText(
@@ -946,6 +1018,7 @@ export class SessionService {
           executionMode: "plan",
           workingDir: worktreePath,
           timeoutSec: this.config.agyTurnTimeoutSec,
+          idleTimeoutSec: this.config.agyIdleTimeoutSec,
           model: this.config.agyModel,
         }),
       );
@@ -957,6 +1030,14 @@ export class SessionService {
             summary: `独立审查调用异常：${reviewTurn.error ?? "未知错误"}`,
             findings: ["请人工复核 diff 后再决定是否创建 PR。"],
           };
+
+      if (!uiPassed) {
+        parsedReview.approved = false;
+        parsedReview.findings = [
+          "无头浏览器 UI 验收命令未通过，请结合下方截图复核。",
+          ...parsedReview.findings,
+        ];
+      }
 
       await this.transport
         .editMessageText(
@@ -978,6 +1059,12 @@ export class SessionService {
           reviewFindings: parsedReview.findings,
         }),
       );
+
+      for (const imgPath of uiScreenshots.slice(0, 4)) {
+        await this.transport
+          .replyImageInThread(session.rootMessageId, imgPath)
+          .catch(() => undefined);
+      }
 
       this.store.updateSession(sessionId, {
         status: "DEV_WAITING_PR",
@@ -1018,7 +1105,8 @@ export class SessionService {
       actionKind === "confirm_spec" ||
       actionKind === "confirm_plan" ||
       actionKind === "start_dev" ||
-      actionKind === "create_pr"
+      actionKind === "create_pr" ||
+      actionKind === "confirm_release"
     ) {
       if (this.config.allowedUserIds.length > 0) {
         return this.config.allowedUserIds.includes(operatorId);
@@ -1319,6 +1407,22 @@ export class SessionService {
       return;
     }
 
+    if (actionKind === "confirm_release") {
+      if (session.status !== "RELEASE_PENDING" || !session.projectSlug) {
+        return;
+      }
+      const targetEnv = session.topicSlug === "online" ? "online" : "dev";
+      this.enqueueForSession(sessionId, () =>
+        this.executeReleasePipeline(
+          sessionId,
+          targetEnv,
+          action.operatorId,
+          action.token,
+        ),
+      );
+      return;
+    }
+
     if (actionKind === "create_pr") {
       if (session.status !== "DEV_WAITING_PR") {
         return;
@@ -1393,6 +1497,209 @@ export class SessionService {
           )
           .catch(() => undefined);
       }
+    }
+  }
+
+  private async handleReleaseRequest(
+    msg: ParsedImMessage,
+    targetEnv: "dev" | "online",
+    rawNote?: string,
+  ): Promise<void> {
+    if (
+      this.config.allowedUserIds.length > 0 &&
+      !this.config.allowedUserIds.includes(msg.senderId)
+    ) {
+      await this.transport
+        .replyTextInThread(msg.messageId, "⚠️ 仅授权白名单用户可发起发布流程。")
+        .catch(() => undefined);
+      return;
+    }
+
+    const project = this.resolveProjectForNewSession(msg);
+    if (!project) {
+      await this.transport
+        .replyTextInThread(
+          msg.messageId,
+          "⚠️ 未能确定目标项目，请带上 `#项目slug` 或 `/repo slug`（例如 `/release dev #enterprise-prj-mgmt`）。",
+        )
+        .catch(() => undefined);
+      return;
+    }
+
+    if (project.executionTarget !== "local" || !project.repoDir) {
+      await this.transport
+        .replyTextInThread(
+          msg.messageId,
+          `⚠️ 项目「${project.name}」为云端模式，暂不支持本地手动发布命令。`,
+        )
+        .catch(() => undefined);
+      return;
+    }
+
+    const extraNote = rawNote
+      ?.replace(/(?:^|\s)(?:\/repo\s+[a-zA-Z0-9._-]+|#[a-zA-Z0-9._-]+)/g, "")
+      .trim() || undefined;
+
+    const inspector =
+      this.worktreeOps.inspectRepoReleaseContext ?? inspectRepoReleaseContext;
+    const ctx = await inspector({ repoDir: project.repoDir });
+
+    const session = this.store.createSession({
+      rootMessageId: msg.messageId,
+      chatId: msg.chatId,
+      chatType: msg.chatType,
+      creatorOpenId: msg.senderId,
+      projectSlug: project.slug,
+      executionTarget: project.executionTarget,
+      status: "RELEASE_PENDING",
+      nowMs: this.nowMs(),
+    });
+    this.store.updateSession(session.sessionId, {
+      topicSlug: targetEnv,
+      latestDevSummary: extraNote,
+      updatedAtMs: this.nowMs(),
+    });
+
+    const card = buildReleaseConfirmCard({
+      sessionId: session.sessionId,
+      projectName: project.name,
+      targetEnv,
+      currentBranch: ctx.currentBranch,
+      headSha: ctx.headSha,
+      packageVersion: ctx.packageVersion,
+      latestTag: ctx.latestTag,
+      hasCustomCommand: Boolean(project.releaseCommand),
+      extraNote,
+    });
+    const sent = await this.transport.replyCardInThread(msg.messageId, card);
+    this.store.updateSession(session.sessionId, {
+      activeCardMessageId: sent.messageId,
+      updatedAtMs: this.nowMs(),
+    });
+  }
+
+  private async executeReleasePipeline(
+    sessionId: string,
+    targetEnv: "dev" | "online",
+    operatorId: string,
+    callbackToken?: string,
+  ): Promise<void> {
+    const session = this.store.getSession(sessionId);
+    if (!session || !session.projectSlug) return;
+    const project = this.registry.projects[session.projectSlug];
+    if (!project || !project.repoDir) return;
+
+    this.store.updateSession(sessionId, {
+      status: "RELEASE_RUNNING",
+      updatedAtMs: this.nowMs(),
+    });
+
+    const progressMsg = await this.transport.replyTextInThread(
+      session.rootMessageId,
+      `🚀 [${project.name}] 已收到发布确认，正在执行 **${targetEnv}** 发布流程...`,
+    );
+
+    try {
+      let ok = false;
+      let summary = "";
+
+      if (project.releaseCommand) {
+        const res = await this.worktreeOps.runVerifyCommands({
+          cwd: project.repoDir,
+          commands: [`RELEASE_ENV=${targetEnv} ${project.releaseCommand}`],
+          timeoutMs: 600_000,
+        });
+        ok = res.passed;
+        const last = res.results[res.results.length - 1];
+        summary = last
+          ? `命令：\`${project.releaseCommand}\`（exit=${last.exitCode}）\n\`\`\`\n${last.outputTail.slice(-1500)}\n\`\`\``
+          : "发布命令已执行。";
+      } else {
+        const inspector =
+          this.worktreeOps.inspectRepoReleaseContext ?? inspectRepoReleaseContext;
+        const ctx = await inspector({ repoDir: project.repoDir });
+        let lastEditMs = 0;
+        const turn = await this.semaphore.run(() =>
+          this.agyRunner.runTurn({
+            project,
+            prompt: buildReleasePrompt({
+              project,
+              targetEnv,
+              currentVersion: ctx.packageVersion,
+              currentBranch: ctx.currentBranch,
+              latestTag: ctx.latestTag,
+              extraNote: session.latestDevSummary,
+            }),
+            conversationId: undefined,
+            executionMode: "auto",
+            workingDir: project.repoDir!,
+            timeoutSec: this.config.agyDevTimeoutSec,
+            idleTimeoutSec: this.config.agyIdleTimeoutSec,
+            model: this.config.agyModel,
+            onProgress: (toolName) => {
+              const now = this.nowMs();
+              if (now - lastEditMs >= this.config.progressEditIntervalMs) {
+                lastEditMs = now;
+                void this.transport
+                  .editMessageText(
+                    progressMsg.messageId,
+                    `🚀 [${project.name}] 正在执行 ${targetEnv} 发布（最近步骤：${toolName}）...`,
+                  )
+                  .catch(() => undefined);
+              }
+            },
+          }),
+        );
+        ok = turn.ok;
+        summary = turn.ok
+          ? turn.response
+          : `执行失败：${turn.error ?? "未知错误"}`;
+      }
+
+      this.store.updateSession(sessionId, {
+        status: ok ? "RELEASE_DONE" : "FAILED",
+        latestDevSummary: summary,
+        updatedAtMs: this.nowMs(),
+      });
+
+      await this.transport
+        .editMessageText(
+          progressMsg.messageId,
+          ok
+            ? `✅ [${project.name}] ${targetEnv} 发布执行完成`
+            : `❌ [${project.name}] ${targetEnv} 发布失败`,
+        )
+        .catch(() => undefined);
+
+      const resultCard = buildReleaseResultCard({
+        projectName: project.name,
+        targetEnv,
+        ok,
+        summary,
+        confirmedByOpenId: operatorId,
+      });
+
+      if (callbackToken) {
+        try {
+          await this.transport.updateCardByToken(callbackToken, resultCard);
+          return;
+        } catch (err) {
+          this.onError(err);
+        }
+      }
+      await this.transport.replyCardInThread(session.rootMessageId, resultCard);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.store.updateSession(sessionId, {
+        status: "FAILED",
+        updatedAtMs: this.nowMs(),
+      });
+      await this.transport
+        .replyTextInThread(
+          session.rootMessageId,
+          `❌ [${project.name}] ${targetEnv} 发布异常：${errMsg}`,
+        )
+        .catch(() => undefined);
     }
   }
 }

@@ -214,6 +214,46 @@ export class FeishuTransport {
     return { messageId: data.message_id ?? "" };
   }
 
+  async replyImageInThread(
+    messageId: string,
+    imagePath: string,
+  ): Promise<{ messageId: string }> {
+    const resolved = path.resolve(imagePath);
+    const dir = path.dirname(resolved);
+    const file = path.basename(resolved);
+    const res = await this.execFn(
+      this.larkBin,
+      [
+        "im",
+        "+messages-reply",
+        "--message-id",
+        messageId,
+        "--reply-in-thread",
+        "--image",
+        file,
+        "--as",
+        "bot",
+        "--json",
+      ],
+      { cwd: dir },
+    );
+    if (res.exitCode !== 0) {
+      throw new Error(
+        `lark-cli replyImageInThread failed: ${res.stderr.trim() || res.stdout.trim()}`,
+      );
+    }
+    try {
+      const parsed = JSON.parse(res.stdout.trim()) as {
+        ok?: boolean;
+        data?: { message_id?: string };
+        message_id?: string;
+      };
+      return { messageId: parsed.data?.message_id ?? parsed.message_id ?? "" };
+    } catch {
+      return { messageId: "" };
+    }
+  }
+
   async editMessageText(messageId: string, text: string): Promise<void> {
     if (!messageId) return;
     await this.runLark(
@@ -823,6 +863,124 @@ export function buildPrCreatedCard(opts: {
         {
           tag: "markdown",
           content: lines.join("\n"),
+        },
+      ],
+    },
+  };
+}
+
+export function buildReleaseConfirmCard(opts: {
+  sessionId: string;
+  projectName: string;
+  targetEnv: "dev" | "online";
+  currentBranch: string;
+  headSha: string;
+  packageVersion?: string;
+  latestTag?: string;
+  hasCustomCommand: boolean;
+  extraNote?: string;
+}): FeishuCard20 {
+  const envLabel = opts.targetEnv === "online" ? "正式环境 (online)" : "内测环境 (dev)";
+  const lines = [
+    `- **目标项目**：${opts.projectName}`,
+    `- **发布环境**：\`${opts.targetEnv}\`（${envLabel}）`,
+    `- **当前分支 / Commit**：\`${opts.currentBranch}\` (\`${opts.headSha}\`)`,
+    opts.packageVersion ? `- **当前 package.json 版本**：\`${opts.packageVersion}\`` : undefined,
+    opts.latestTag ? `- **最新 Git Tag**：\`${opts.latestTag}\`` : undefined,
+    `- **执行方式**：${opts.hasCustomCommand ? "项目自定义 `releaseCommand`" : "由 Antigravity 严格按仓库 `AGENTS.md` 发布与 Release Note 规范执行"}`,
+    opts.extraNote ? `- **发布备注**：${truncateUtf8Bytes(opts.extraNote, 300).text}` : undefined,
+    ``,
+    `> ⚠️ 请确认发布环境与代码状态无误后再点击确认；绝不执行 \`git push --force\`。`,
+  ].filter((x): x is string => x !== undefined);
+
+  return {
+    schema: "2.0",
+    config: { width_mode: "fill" },
+    header: {
+      template: opts.targetEnv === "online" ? "red" : "orange",
+      title: {
+        tag: "plain_text",
+        content: `[发布确认] ${opts.projectName} · ${opts.targetEnv.toUpperCase()}`,
+      },
+    },
+    body: {
+      elements: [
+        { tag: "markdown", content: lines.join("\n") },
+        {
+          tag: "column_set",
+          flex_mode: "none",
+          columns: [
+            {
+              tag: "column",
+              width: "auto",
+              elements: [
+                {
+                  tag: "button",
+                  type: opts.targetEnv === "online" ? "danger" : "primary",
+                  text: {
+                    tag: "plain_text",
+                    content: `🚀 确认执行 ${opts.targetEnv} 发布`,
+                  },
+                  behaviors: [
+                    {
+                      type: "callback",
+                      value: { sessionId: opts.sessionId, action: "confirm_release" },
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              tag: "column",
+              width: "auto",
+              elements: [
+                {
+                  tag: "button",
+                  type: "default",
+                  text: { tag: "plain_text", content: "🗑️ 取消发布" },
+                  behaviors: [
+                    {
+                      type: "callback",
+                      value: { sessionId: opts.sessionId, action: "close_session" },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+export function buildReleaseResultCard(opts: {
+  projectName: string;
+  targetEnv: "dev" | "online";
+  ok: boolean;
+  summary: string;
+  confirmedByOpenId: string;
+}): FeishuCard20 {
+  return {
+    schema: "2.0",
+    config: { width_mode: "fill" },
+    header: {
+      template: opts.ok ? "green" : "red",
+      title: {
+        tag: "plain_text",
+        content: `${opts.ok ? "🎉 发布完成" : "❌ 发布失败"} · ${opts.projectName} (${opts.targetEnv})`,
+      },
+    },
+    body: {
+      elements: [
+        {
+          tag: "markdown",
+          content: [
+            `- **操作人**：\`${opts.confirmedByOpenId}\``,
+            `- **目标环境**：\`${opts.targetEnv}\``,
+            ``,
+            truncateUtf8Bytes(opts.summary, 16_000).text,
+          ].join("\n"),
         },
       ],
     },

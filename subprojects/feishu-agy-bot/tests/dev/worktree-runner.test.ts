@@ -7,7 +7,9 @@ import {
   cleanupWorktree,
   commitPushAndCreatePr,
   createIsolatedWorktree,
+  inspectRepoReleaseContext,
   inspectWorktreeChanges,
+  runUiVerification,
   runVerifyCommands,
 } from "../../src/dev/worktree-runner.js";
 
@@ -129,5 +131,36 @@ describe("Isolated Worktree Runner & PR Publisher", () => {
 
     await cleanupWorktree({ repoDir, worktreePath: wtPath });
     expect(fs.existsSync(wtPath)).toBe(false);
+  });
+
+  it("runs headless UI verification, collects screenshots, and inspects repo release context", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "feishu-ui-rel-"));
+    tempDirs.push(tmp);
+    git(tmp, ["init", "-b", "main"]);
+    git(tmp, ["config", "user.email", "bot@example.com"]);
+    git(tmp, ["config", "user.name", "Bot"]);
+    fs.writeFileSync(
+      path.join(tmp, "package.json"),
+      JSON.stringify({ name: "demo", version: "1.2.3" }),
+      "utf8",
+    );
+    git(tmp, ["add", "package.json"]);
+    git(tmp, ["commit", "-m", "init"]);
+    git(tmp, ["tag", "v1.2.3-dev.1"]);
+
+    const uiRes = await runUiVerification({
+      cwd: tmp,
+      command:
+        "mkdir -p .ui-screenshots && printf 'png1' > .ui-screenshots/01-home.png && printf 'png2' > .ui-screenshots/02-detail.png",
+    });
+    expect(uiRes.passed).toBe(true);
+    expect(uiRes.screenshotPaths).toHaveLength(2);
+    expect(uiRes.screenshotPaths[0]).toContain("01-home.png");
+
+    const ctx = await inspectRepoReleaseContext({ repoDir: tmp });
+    expect(ctx.currentBranch).toBe("main");
+    expect(ctx.packageVersion).toBe("1.2.3");
+    expect(ctx.latestTag).toBe("v1.2.3-dev.1");
+    expect(ctx.headSha).toMatch(/^[0-9a-f]{7,}$/);
   });
 });

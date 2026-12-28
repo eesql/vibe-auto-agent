@@ -731,4 +731,63 @@ describe("SessionService Orchestrator", () => {
     );
     h.store.close();
   });
+
+  it("handles /help, /projects, and HITL-gated /release dev|online flow", async () => {
+    const h = createHarness({
+      agyRunTurn: async () => ({
+        ok: true,
+        conversationId: "conv-rel",
+        response: "已完成 dev 发布：v1.3.0-dev.1 已推送至 miaoda sprint/default。",
+        durationMs: 12,
+        unexpectedDirtyFiles: [],
+      }),
+    });
+
+    (h.service as unknown as { worktreeOps: Record<string, unknown> }).worktreeOps = {
+      ...(h.service as unknown as { worktreeOps: Record<string, unknown> }).worktreeOps,
+      inspectRepoReleaseContext: vi.fn(async () => ({
+        currentBranch: "main",
+        headSha: "abc1234",
+        latestTag: "v1.2.0",
+        packageVersion: "1.3.0",
+      })),
+    };
+
+    await h.service.handleMessage(
+      makeMsg({ messageId: "om_help", content: "/help" }),
+    );
+    expect(h.sentTexts.some((t) => t.text.includes("/release dev"))).toBe(true);
+
+    await h.service.handleMessage(
+      makeMsg({ messageId: "om_rel_1", content: "/release dev 修复通知提醒" }),
+    );
+    const relSess = h.store.findSessionByRootMessage("om_rel_1")!;
+    expect(relSess.status).toBe("RELEASE_PENDING");
+    expect(relSess.topicSlug).toBe("dev");
+    expect(JSON.stringify(h.sentCards[h.sentCards.length - 1].card)).toContain(
+      "confirm_release",
+    );
+    // Must NOT run agy before explicit card confirmation
+    expect(h.agyCalls).toHaveLength(0);
+
+    await h.service.handleCardAction({
+      eventId: "ev_rel_confirm",
+      operatorId: "ou_eric",
+      chatId: "oc_p2p_eric",
+      messageId: relSess.activeCardMessageId!,
+      token: "tok_rel",
+      actionTag: "button",
+      actionValue: { sessionId: relSess.sessionId, action: "confirm_release" },
+      raw: {},
+    });
+    await h.service.drain();
+
+    expect(h.agyCalls).toHaveLength(1);
+    expect(h.agyCalls[0].prompt).toContain("AGENTS.md");
+    expect(h.store.getSession(relSess.sessionId)?.status).toBe("RELEASE_DONE");
+    expect(JSON.stringify(h.updatedCards[h.updatedCards.length - 1].card)).toContain(
+      "v1.3.0-dev.1",
+    );
+    h.store.close();
+  });
 });

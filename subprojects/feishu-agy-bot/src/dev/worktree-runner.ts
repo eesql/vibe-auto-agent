@@ -271,3 +271,84 @@ export async function cleanupWorktree(opts: {
   await execFn("git", ["worktree", "remove", "--force", resolvedWt], opts.repoDir);
   await fs.rm(resolvedWt, { recursive: true, force: true });
 }
+
+export interface UiVerificationResult {
+  passed: boolean;
+  exitCode: number;
+  outputTail: string;
+  screenshotPaths: string[];
+}
+
+const IMAGE_EXT_REGEX = /\.(?:png|jpe?g|webp)$/i;
+
+export async function runUiVerification(opts: {
+  cwd: string;
+  command: string;
+  screenshotsDir?: string;
+  timeoutMs?: number;
+  execFn?: ExternalExecFn;
+}): Promise<UiVerificationResult> {
+  const execFn = opts.execFn ?? defaultExternalExec;
+  const timeoutMs = opts.timeoutMs ?? 240_000;
+  const res = await execFn("/bin/sh", ["-lc", opts.command], opts.cwd, timeoutMs);
+  const combined = redactSecrets(
+    [res.stdout, res.stderr].filter((s) => s.trim().length > 0).join("\n"),
+  );
+  const outputTail = combined.length > 2_000 ? combined.slice(-2_000) : combined;
+
+  const dirRel = opts.screenshotsDir?.trim() || ".ui-screenshots";
+  const resolvedDir = path.resolve(opts.cwd, dirRel);
+  const screenshotPaths: string[] = [];
+  try {
+    const entries = await fs.readdir(resolvedDir, { withFileTypes: true });
+    const files = entries
+      .filter((e) => e.isFile() && IMAGE_EXT_REGEX.test(e.name))
+      .map((e) => path.join(resolvedDir, e.name))
+      .sort();
+    screenshotPaths.push(...files.slice(0, 5));
+  } catch {
+    // Screenshots directory is optional if the command produced none
+  }
+
+  return {
+    passed: res.exitCode === 0,
+    exitCode: res.exitCode,
+    outputTail,
+    screenshotPaths,
+  };
+}
+
+export interface RepoReleaseContext {
+  currentBranch: string;
+  headSha: string;
+  latestTag?: string;
+  packageVersion?: string;
+}
+
+export async function inspectRepoReleaseContext(opts: {
+  repoDir: string;
+  execFn?: ExternalExecFn;
+}): Promise<RepoReleaseContext> {
+  const execFn = opts.execFn ?? defaultExternalExec;
+  const branchRes = await execFn("git", ["rev-parse", "--abbrev-ref", "HEAD"], opts.repoDir);
+  const shaRes = await execFn("git", ["rev-parse", "--short", "HEAD"], opts.repoDir);
+  const tagRes = await execFn("git", ["describe", "--tags", "--abbrev=0"], opts.repoDir);
+
+  let packageVersion: string | undefined;
+  try {
+    const rawPkg = await fs.readFile(path.join(opts.repoDir, "package.json"), "utf8");
+    const parsed = JSON.parse(rawPkg) as { version?: unknown };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      packageVersion = parsed.version.trim();
+    }
+  } catch {
+    packageVersion = undefined;
+  }
+
+  return {
+    currentBranch: branchRes.exitCode === 0 ? branchRes.stdout.trim() : "unknown",
+    headSha: shaRes.exitCode === 0 ? shaRes.stdout.trim() : "unknown",
+    latestTag: tagRes.exitCode === 0 && tagRes.stdout.trim() ? tagRes.stdout.trim() : undefined,
+    packageVersion,
+  };
+}
