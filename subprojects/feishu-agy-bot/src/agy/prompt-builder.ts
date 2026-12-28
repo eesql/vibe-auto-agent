@@ -138,3 +138,97 @@ export function parseAgyPlanReply(responseText: string): ParsedPlanReply {
     planMarkdown: cleanedPlan || undefined,
   };
 }
+
+export interface ParsedReviewReply {
+  approved: boolean;
+  summary: string;
+  findings: string[];
+}
+
+export function buildDevImplementPrompt(opts: {
+  project: ProjectConfig;
+  specPath: string;
+  planPath: string;
+  specMarkdown: string;
+  planMarkdown: string;
+}): string {
+  return [
+    `你现在位于项目「${opts.project.name}」的隔离 git worktree 中（已切换至独立特性分支），请严格按照已锁定的 Spec 与开发计划执行 TDD 编码与本地测试。`,
+    `硬性安全边界：`,
+    `1. 严禁执行 git push、严禁切换到 main/master 分支、严禁修改当前 worktree 以外的任何目录或运行中的测试服务。`,
+    `2. 严格按计划先写测试再实现，确保改动最小且清晰。`,
+    `3. 完成后输出简明的中文实现摘要（改动文件列表与自测结果）。`,
+    ``,
+    `Spec 路径：${opts.specPath}`,
+    `Plan 路径：${opts.planPath}`,
+    ``,
+    `=== 锁定 Spec ===`,
+    opts.specMarkdown,
+    ``,
+    `=== 锁定开发计划 ===`,
+    opts.planMarkdown,
+  ].join("\n");
+}
+
+export function buildAutoFixPrompt(opts: {
+  failuresSummary: string;
+  attempt: number;
+  maxAttempts: number;
+}): string {
+  return [
+    `自动验证命令失败（第 ${opts.attempt}/${opts.maxAttempts} 轮自动修复）。`,
+    `请根据以下真实错误输出定位根因并最小化修复代码与测试，不要绕过测试，也不要执行 git push：`,
+    ``,
+    opts.failuresSummary,
+  ].join("\n");
+}
+
+export function buildIndependentReviewPrompt(opts: {
+  project: ProjectConfig;
+  specMarkdown: string;
+  changedFiles: string[];
+  diffStat: string;
+}): string {
+  return [
+    `你是独立只读代码审查员（fresh context, plan mode）。请审查当前隔离 worktree 中针对项目「${opts.project.name}」的代码改动，严禁修改任何文件。`,
+    `请对照下方 Spec 检查是否存在逻辑缺陷、边界漏洞、安全隐患或测试缺失，并严格输出 <review_json>{"approved": true|false, "summary": "一句话总结", "findings": ["问题1", ...]}</review_json>。`,
+    ``,
+    `改动文件：${opts.changedFiles.join(", ") || "(无)"}`,
+    opts.diffStat ? `Diff 摘要：\n${opts.diffStat}` : "",
+    ``,
+    `=== 锁定 Spec ===`,
+    opts.specMarkdown,
+  ].join("\n");
+}
+
+const REVIEW_JSON_REGEX = /<review_json>\s*([\s\S]*?)\s*<\/review_json>/i;
+
+export function parseReviewReply(responseText: string): ParsedReviewReply {
+  const match = responseText.match(REVIEW_JSON_REGEX);
+  if (match?.[1]) {
+    try {
+      const parsed = JSON.parse(match[1].trim()) as Record<string, unknown>;
+      if (typeof parsed.approved === "boolean") {
+        return {
+          approved: parsed.approved,
+          summary:
+            typeof parsed.summary === "string" && parsed.summary.trim()
+              ? parsed.summary.trim()
+              : parsed.approved
+                ? "审查通过"
+                : "审查发现待修复问题",
+          findings: Array.isArray(parsed.findings)
+            ? parsed.findings.map((f) => String(f))
+            : [],
+        };
+      }
+    } catch {
+      // fall through to conservative fallback
+    }
+  }
+  return {
+    approved: false,
+    summary: responseText.trim().slice(0, 300) || "独立审查未返回结构化结论",
+    findings: ["Reviewer 未输出标准 <review_json> 结构，请人工复核 diff。"],
+  };
+}

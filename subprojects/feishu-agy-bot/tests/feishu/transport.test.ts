@@ -4,7 +4,10 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildClosedSessionCard,
+  buildDevReviewCard,
+  buildLockedPlanCard,
   buildLockedSpecCard,
+  buildPrCreatedCard,
   buildProjectSelectCard,
   buildSpecReviewCard,
   FeishuTransport,
@@ -194,5 +197,40 @@ describe("Feishu Transport & Card 2.0 Builders", () => {
     expect(reviewCard.config?.width_mode).toBe("fill");
     expect(reviewJson).toContain('"behaviors":[{"type":"callback"');
     expect(Buffer.byteLength(reviewJson, "utf8")).toBeLessThan(26_000);
+
+    const lockedPlan = buildLockedPlanCard({
+      sessionId: "sess-p2",
+      projectName: "App A",
+      specPath: "docs/s.md",
+      planPath: "docs/p.md",
+      planSha256: "1234567890abcdef",
+      agyConversationId: "conv-p2",
+      confirmedByOpenId: "ou_eric",
+    });
+    expect(JSON.stringify(lockedPlan)).toContain("start_dev");
+
+    const devReview = buildDevReviewCard({
+      sessionId: "sess-p2",
+      projectName: "App A",
+      branchName: "bot/demo-1234",
+      changedFiles: ["src/a.ts"],
+      verifySummary: "✅ npm test (0)",
+      reviewApproved: true,
+      reviewSummary: "LGTM",
+      reviewFindings: [],
+    });
+    expect(devReview.config?.width_mode).toBe("fill");
+    expect(JSON.stringify(devReview)).toContain("create_pr");
+
+    const prCard = buildPrCreatedCard({
+      sessionId: "sess-p2",
+      projectName: "App A",
+      branchName: "bot/demo-1234",
+      commitSha: "abcdef123456",
+      prUrl: "https://github.com/org/repo/pull/9",
+      confirmedByOpenId: "ou_eric",
+    });
+    expect(JSON.stringify(prCard)).toContain("https://github.com/org/repo/pull/9");
+    expect(JSON.stringify(prCard)).not.toContain("create_pr");
   });
 });

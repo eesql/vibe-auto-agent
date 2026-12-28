@@ -8,12 +8,16 @@ import {
   type AgySpawnProcess,
 } from "../../src/agy/cli-runner.js";
 import {
+  buildAutoFixPrompt,
+  buildDevImplementPrompt,
   buildFollowUpPrompt,
+  buildIndependentReviewPrompt,
   buildInitialPlanPrompt,
   buildInitialSpecPrompt,
   buildPlanFollowUpPrompt,
   parseAgyPlanReply,
   parseAgySpecReply,
+  parseReviewReply,
 } from "../../src/agy/prompt-builder.js";
 
 function createFakeAgyProc(ndjsonLines: string[], exitCode = 0) {
@@ -316,5 +320,31 @@ describe("Agy CLI Runner & Prompt Builder", () => {
         },
       }),
     ).toContain("把 Task 2 拆细一点");
+
+    const devPrompt = buildDevImplementPrompt({
+      project: localProject,
+      specPath: "docs/superpowers/specs/s.md",
+      planPath: "docs/superpowers/plans/p.md",
+      specMarkdown: "# Spec",
+      planMarkdown: "# Plan",
+    });
+    expect(devPrompt).toContain("git push");
+    expect(
+      buildAutoFixPrompt({ failuresSummary: "vitest failed", attempt: 1, maxAttempts: 2 }),
+    ).toContain("vitest failed");
+
+    const reviewPrompt = buildIndependentReviewPrompt({
+      project: localProject,
+      specMarkdown: "# Spec",
+      changedFiles: ["src/a.ts"],
+      diffStat: "src/a.ts | 10 +++",
+    });
+    expect(reviewPrompt).toContain("<review_json>");
+
+    const parsedRev = parseReviewReply(
+      '审查完成\n<review_json>{"approved":true,"summary":"LGTM","findings":[]}</review_json>',
+    );
+    expect(parsedRev.approved).toBe(true);
+    expect(parsedRev.summary).toBe("LGTM");
   });
 });

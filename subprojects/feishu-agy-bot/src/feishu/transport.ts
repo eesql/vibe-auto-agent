@@ -630,8 +630,169 @@ export function buildLockedPlanCard(opts: {
             `- **Plan 路径**：\`${opts.planPath}\`${specLine}`,
             `- **Plan SHA-256**：\`${opts.planSha256.slice(0, 12)}\``,
             `- **确认人**：\`${opts.confirmedByOpenId}\`${resumeLine}`,
-            `- **重新修订**：在话题内发送 \`/reopen\` 可重新激活修订。`,
+            `- **重新修订**：在话题内发送 \`/reopen\` 可重新激活修订；或点击下方按钮进入隔离分支自动开发与测试。`,
           ].join("\n"),
+        },
+        {
+          tag: "column_set",
+          flex_mode: "none",
+          columns: [
+            {
+              tag: "column",
+              width: "auto",
+              elements: [
+                {
+                  tag: "button",
+                  type: "primary",
+                  text: { tag: "plain_text", content: "🚀 开始自动开发与测试" },
+                  behaviors: [
+                    {
+                      type: "callback",
+                      value: { sessionId: opts.sessionId, action: "start_dev" },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+export function buildDevReviewCard(opts: {
+  sessionId: string;
+  projectName: string;
+  branchName: string;
+  changedFiles: string[];
+  verifySummary: string;
+  reviewApproved: boolean;
+  reviewSummary: string;
+  reviewFindings: string[];
+}): FeishuCard20 {
+  const filesPreview =
+    opts.changedFiles.length > 0
+      ? opts.changedFiles
+          .slice(0, 20)
+          .map((f) => `- \`${f}\``)
+          .join("\n") +
+        (opts.changedFiles.length > 20
+          ? `\n- ...共 ${opts.changedFiles.length} 个文件`
+          : "")
+      : "- (无改动文件)";
+
+  const reviewIcon = opts.reviewApproved ? "✅ 通过" : "⚠️ 需关注";
+  const findingsBlock =
+    opts.reviewFindings.length > 0
+      ? `\n\n**审查发现**：\n${opts.reviewFindings
+          .slice(0, 6)
+          .map((f) => `- ${truncateUtf8Bytes(f, 240).text}`)
+          .join("\n")}`
+      : "";
+
+  const content = truncateUtf8Bytes(
+    [
+      `- **隔离分支**：\`${opts.branchName}\``,
+      `- **独立审查**：${reviewIcon} — ${opts.reviewSummary}`,
+      ``,
+      `**验证命令结果**：\n${opts.verifySummary || "- (未配置 verifyCommands)"}`,
+      ``,
+      `**改动文件**：\n${filesPreview}${findingsBlock}`,
+      ``,
+      `确认无误后点击下方按钮推送分支并创建 PR（绝不直接推送/合并 \`main\`）；如需调整代码，可直接在话题回复继续修订。`,
+    ].join("\n"),
+    18_000,
+  ).text;
+
+  return {
+    schema: "2.0",
+    config: { width_mode: "fill" },
+    header: {
+      template: opts.reviewApproved ? "turquoise" : "orange",
+      title: {
+        tag: "plain_text",
+        content: `[开发验收] ${opts.projectName} · ${opts.branchName}`,
+      },
+    },
+    body: {
+      elements: [
+        { tag: "markdown", content },
+        {
+          tag: "column_set",
+          flex_mode: "none",
+          columns: [
+            {
+              tag: "column",
+              width: "auto",
+              elements: [
+                {
+                  tag: "button",
+                  type: "primary",
+                  text: { tag: "plain_text", content: "📤 推送并创建 PR" },
+                  behaviors: [
+                    {
+                      type: "callback",
+                      value: { sessionId: opts.sessionId, action: "create_pr" },
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              tag: "column",
+              width: "auto",
+              elements: [
+                {
+                  tag: "button",
+                  type: "default",
+                  text: { tag: "plain_text", content: "🗑️ 关闭并清理 Worktree" },
+                  behaviors: [
+                    {
+                      type: "callback",
+                      value: { sessionId: opts.sessionId, action: "close_session" },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+export function buildPrCreatedCard(opts: {
+  sessionId: string;
+  projectName: string;
+  branchName: string;
+  commitSha: string;
+  prUrl: string;
+  specPath?: string;
+  planPath?: string;
+  confirmedByOpenId: string;
+}): FeishuCard20 {
+  const lines = [
+    `- **Pull Request**：${opts.prUrl}`,
+    `- **分支 / Commit**：\`${opts.branchName}\` (\`${opts.commitSha.slice(0, 8)}\`)`,
+    opts.specPath ? `- **Spec**：\`${opts.specPath}\`` : undefined,
+    opts.planPath ? `- **Plan**：\`${opts.planPath}\`` : undefined,
+    `- **操作人**：\`${opts.confirmedByOpenId}\``,
+  ].filter(Boolean);
+
+  return {
+    schema: "2.0",
+    config: { width_mode: "fill" },
+    header: {
+      template: "green",
+      title: { tag: "plain_text", content: `🎉 PR 已创建 · ${opts.projectName}` },
+    },
+    body: {
+      elements: [
+        {
+          tag: "markdown",
+          content: lines.join("\n"),
         },
       ],
     },
