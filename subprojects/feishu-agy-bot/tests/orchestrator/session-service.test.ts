@@ -67,6 +67,7 @@ function createHarness(opts: {
     larkBin: "lark-cli",
     agyTurnTimeoutSec: 60,
     maxConcurrentAgyTurns: 2,
+    maxAutoFixRetries: 2,
     progressEditIntervalMs: 10,
     ...opts.configOverrides,
   };

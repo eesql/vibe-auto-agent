@@ -12,6 +12,9 @@ export type SessionStatus =
   | "PLANNING"
   | "PLAN_WAITING_FEEDBACK"
   | "PLAN_CONFIRMED"
+  | "DEV_RUNNING"
+  | "DEV_WAITING_PR"
+  | "PR_CREATED"
   | "CLOSED"
   | "FAILED";
 
@@ -32,6 +35,10 @@ export interface SessionRecord {
   latestPlanMarkdown?: string;
   confirmedPlanPath?: string;
   confirmedPlanSha256?: string;
+  worktreePath?: string;
+  branchName?: string;
+  prUrl?: string;
+  latestDevSummary?: string;
   activeCardMessageId?: string;
   pendingInitialMessageJson?: string;
   createdAtMs: number;
@@ -83,6 +90,10 @@ interface SessionRow {
   latest_plan_markdown: string | null;
   confirmed_plan_path: string | null;
   confirmed_plan_sha256: string | null;
+  worktree_path: string | null;
+  branch_name: string | null;
+  pr_url: string | null;
+  latest_dev_summary: string | null;
   active_card_message_id: string | null;
   pending_initial_message_json: string | null;
   created_at_ms: number;
@@ -118,6 +129,10 @@ function rowToSession(row: SessionRow): SessionRecord {
     latestPlanMarkdown: row.latest_plan_markdown ?? undefined,
     confirmedPlanPath: row.confirmed_plan_path ?? undefined,
     confirmedPlanSha256: row.confirmed_plan_sha256 ?? undefined,
+    worktreePath: row.worktree_path ?? undefined,
+    branchName: row.branch_name ?? undefined,
+    prUrl: row.pr_url ?? undefined,
+    latestDevSummary: row.latest_dev_summary ?? undefined,
     activeCardMessageId: row.active_card_message_id ?? undefined,
     pendingInitialMessageJson: row.pending_initial_message_json ?? undefined,
     createdAtMs: row.created_at_ms,
@@ -170,6 +185,10 @@ export class BotStore {
         latest_plan_markdown TEXT,
         confirmed_plan_path TEXT,
         confirmed_plan_sha256 TEXT,
+        worktree_path TEXT,
+        branch_name TEXT,
+        pr_url TEXT,
+        latest_dev_summary TEXT,
         active_card_message_id TEXT,
         pending_initial_message_json TEXT,
         created_at_ms INTEGER NOT NULL,
@@ -212,6 +231,10 @@ export class BotStore {
       "latest_plan_markdown",
       "confirmed_plan_path",
       "confirmed_plan_sha256",
+      "worktree_path",
+      "branch_name",
+      "pr_url",
+      "latest_dev_summary",
     ]) {
       if (!existingCols.has(colName)) {
         this.db.exec(`ALTER TABLE sessions ADD COLUMN ${colName} TEXT;`);
@@ -331,6 +354,10 @@ export class BotStore {
           latest_plan_markdown = ?,
           confirmed_plan_path = ?,
           confirmed_plan_sha256 = ?,
+          worktree_path = ?,
+          branch_name = ?,
+          pr_url = ?,
+          latest_dev_summary = ?,
           active_card_message_id = ?,
           pending_initial_message_json = ?,
           updated_at_ms = ?
@@ -348,6 +375,10 @@ export class BotStore {
         merged.latestPlanMarkdown ?? null,
         merged.confirmedPlanPath ?? null,
         merged.confirmedPlanSha256 ?? null,
+        merged.worktreePath ?? null,
+        merged.branchName ?? null,
+        merged.prUrl ?? null,
+        merged.latestDevSummary ?? null,
         merged.activeCardMessageId ?? null,
         merged.pendingInitialMessageJson ?? null,
         merged.updatedAtMs,

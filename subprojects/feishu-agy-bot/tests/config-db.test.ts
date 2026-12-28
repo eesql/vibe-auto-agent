@@ -37,6 +37,8 @@ describe("Config & SQLite Store", () => {
     );
     const reg = loadProjectsRegistry(cfgPath, { checkLocalPaths: true });
     expect(reg.projects["local-app"].specOutputDir).toBe("docs/superpowers/specs");
+    expect(reg.projects["local-app"].baseBranch).toBe("main");
+    expect(reg.projects["local-app"].verifyCommands).toEqual([]);
     expect(reg.projects["cloud-app"].repoDir).toBeUndefined();
     expect(() =>
       loadProjectsRegistry(
@@ -88,11 +90,16 @@ describe("Config & SQLite Store", () => {
       agyConversationId: "conv-123",
       latestSpecMarkdown: "# Spec",
       activeCardMessageId: "om_card_1",
-      status: "WAITING_FEEDBACK",
+      worktreePath: "/tmp/wt-1",
+      branchName: "bot/demo-1234",
+      prUrl: "https://github.com/org/repo/pull/1",
+      status: "PR_CREATED",
     });
-    expect(store.findSessionByMessageId("om_card_1")?.agyConversationId).toBe(
-      "conv-123",
-    );
+    const updated = store.findSessionByMessageId("om_card_1");
+    expect(updated?.agyConversationId).toBe("conv-123");
+    expect(updated?.worktreePath).toBe("/tmp/wt-1");
+    expect(updated?.branchName).toBe("bot/demo-1234");
+    expect(updated?.prUrl).toBe("https://github.com/org/repo/pull/1");
 
     store.appendTurn({
       sessionId: created.sessionId,

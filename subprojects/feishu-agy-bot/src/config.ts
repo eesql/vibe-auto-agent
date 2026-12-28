@@ -8,8 +8,10 @@ const RawProjectEntrySchema = z.object({
   name: z.string().min(1),
   executionTarget: ExecutionTargetSchema.default("local"),
   repoDir: z.string().min(1).optional(),
+  baseBranch: z.string().min(1).default("main"),
   specOutputDir: z.string().min(1).default("docs/superpowers/specs"),
   planOutputDir: z.string().min(1).default("docs/superpowers/plans"),
+  verifyCommands: z.array(z.string().min(1)).default([]),
   remoteProjectId: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
 });
@@ -27,8 +29,10 @@ export interface ProjectConfig {
   name: string;
   executionTarget: ExecutionTarget;
   repoDir?: string;
+  baseBranch?: string;
   specOutputDir: string;
   planOutputDir?: string;
+  verifyCommands?: string[];
   remoteProjectId?: string;
   model?: string;
 }
@@ -78,6 +82,7 @@ export interface BotConfig {
   agyModel?: string;
   agyTurnTimeoutSec: number;
   maxConcurrentAgyTurns: number;
+  maxAutoFixRetries: number;
   progressEditIntervalMs: number;
 }
 
@@ -95,6 +100,7 @@ export function loadBotConfig(env: NodeJS.ProcessEnv = process.env): BotConfig {
     agyModel: env.AGY_MODEL?.trim() || undefined,
     agyTurnTimeoutSec: parsePositiveInt(env.AGY_TURN_TIMEOUT_SEC, 300),
     maxConcurrentAgyTurns: parsePositiveInt(env.MAX_CONCURRENT_AGY_TURNS, 2),
+    maxAutoFixRetries: parsePositiveInt(env.MAX_AUTO_FIX_RETRIES, 2),
     progressEditIntervalMs: parsePositiveInt(env.PROGRESS_EDIT_INTERVAL_MS, 3000),
   };
 }
@@ -137,8 +143,10 @@ export function loadProjectsRegistry(
       name: entry.name,
       executionTarget: entry.executionTarget,
       repoDir: entry.repoDir,
+      baseBranch: entry.baseBranch,
       specOutputDir: entry.specOutputDir,
       planOutputDir: entry.planOutputDir,
+      verifyCommands: entry.verifyCommands,
       remoteProjectId: entry.remoteProjectId,
       model: entry.model,
     };

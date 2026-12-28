@@ -26,6 +26,7 @@ export interface AgyTurnRequest {
   project: ProjectConfig;
   prompt: string;
   conversationId?: string;
+  executionMode?: "plan" | "auto";
   attachmentDir?: string;
   workingDir: string;
   timeoutSec: number;
@@ -83,11 +84,12 @@ export function buildSanitizedAgyEnv(
 }
 
 export function buildAgyArgs(req: AgyTurnRequest): string[] {
+  const mode = req.executionMode ?? "plan";
   const args = [
     "-p",
     req.prompt,
     "--mode",
-    "plan",
+    mode,
     "--sandbox",
     "--output-format",
     "stream-json",
@@ -162,8 +164,9 @@ export class AgyCliRunner {
 
   async runTurn(req: AgyTurnRequest): Promise<AgyTurnResult> {
     const startedAt = Date.now();
-    const isLocal = req.project.executionTarget === "local";
-    const beforeDirty = isLocal ? await this.gitStatusFn(req.workingDir) : [];
+    const isLocalReadOnly =
+      req.project.executionTarget === "local" && (req.executionMode ?? "plan") === "plan";
+    const beforeDirty = isLocalReadOnly ? await this.gitStatusFn(req.workingDir) : [];
     const beforeSet = new Set(beforeDirty);
 
     const args = buildAgyArgs(req);
@@ -297,7 +300,7 @@ export class AgyCliRunner {
           handleLine(stdoutBuf);
         }
 
-        const afterDirty = isLocal ? await this.gitStatusFn(req.workingDir) : [];
+        const afterDirty = isLocalReadOnly ? await this.gitStatusFn(req.workingDir) : [];
         const unexpectedDirtyFiles = afterDirty.filter((f) => !beforeSet.has(f));
 
         const response = redactSecrets(finalResponse ?? accumulatedText).trim();

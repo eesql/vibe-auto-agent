@@ -94,6 +94,17 @@ describe("Agy CLI Runner & Prompt Builder", () => {
     expect(remoteArgs).toContain("--project");
     expect(remoteArgs).toContain("remote-proj-1");
     expect(remoteArgs).not.toContain("--add-dir");
+
+    const autoArgs = buildAgyArgs({
+      project: localProject,
+      prompt: "Implement plan",
+      conversationId: "conv-1",
+      executionMode: "auto",
+      workingDir: "/tmp/wt",
+      timeoutSec: 300,
+    });
+    expect(autoArgs[autoArgs.indexOf("--mode") + 1]).toBe("auto");
+    expect(autoArgs).toContain("--sandbox");
   });
 
   it("streams init/step_update/result NDJSON and checks pre/post git status delta (Review Focus #2)", async () => {
