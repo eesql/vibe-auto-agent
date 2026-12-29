@@ -277,45 +277,7 @@ export class SessionService {
     }
 
     const rootText = msg.content.trim();
-    if (/^\/help(?:\s|$)/i.test(rootText)) {
-      const projectList = Object.values(this.registry.projects)
-        .map((p) => `- \`${p.slug}\`（${p.name}）${p.slug === this.registry.defaultProject ? " [默认]" : ""}`)
-        .join("\n");
-      await this.transport.replyTextInThread(
-        msg.messageId,
-        [
-          `🤖 **Feishu Antigravity Bot 使用指南**`,
-          `- **提需求**：直接发文字/图片/引用/合并转发/飞书文档链接即可启动 Spec 评估（多项目可用 \`#项目slug\` 或 \`/repo slug\` 指定）。`,
-          `- **完整链路**：Spec 评估 → 锁定 Spec → \`/plan\` 生成开发计划 → 锁定 Plan → \`/dev\` 隔离分支自动开发 + 门禁测试 + 独立审查 → 确认推送创建 PR。`,
-          `- **会话指令**：话题内 \`//\` 开头视为旁白忽略；\`/reopen\` 重新激活已锁定 Spec/Plan；\`/projects\` 查看项目列表。`,
-          `- **手动发布**：\`/release dev\` 或 \`/release online\`（仅人工触发 + 二次卡片确认，严格按仓库 \`AGENTS.md\` 执行版本号/Tag/Release Note）。`,
-          ``,
-          `**已配置项目**：`,
-          projectList || "- (无)",
-        ].join("\n"),
-      );
-      return;
-    }
-
-    if (/^\/projects?(?:\s|$)/i.test(rootText)) {
-      const lines = Object.values(this.registry.projects).map(
-        (p) =>
-          `- \`${p.slug}\` · **${p.name}** (${p.executionTarget}${p.slug === this.registry.defaultProject ? " · 默认" : ""})`,
-      );
-      await this.transport.replyTextInThread(
-        msg.messageId,
-        `**可用项目列表**：\n${lines.join("\n") || "- (无)"}`,
-      );
-      return;
-    }
-
-    const releaseMatch = rootText.match(/^\/release\s+(dev|online)(?:\s+([\s\S]*))?$/i);
-    if (releaseMatch) {
-      await this.handleReleaseRequest(
-        msg,
-        releaseMatch[1].toLowerCase() as "dev" | "online",
-        (releaseMatch[2] ?? "").trim() || undefined,
-      );
+    if (await this.tryHandleGlobalSlashCommand(msg, msg.messageId)) {
       return;
     }
 
@@ -365,6 +327,16 @@ export class SessionService {
   ): Promise<void> {
     const trimmed = msg.content.trim();
     if (trimmed.startsWith("//")) {
+      return;
+    }
+
+    if (
+      await this.tryHandleGlobalSlashCommand(
+        msg,
+        session.rootMessageId,
+        session.projectSlug,
+      )
+    ) {
       return;
     }
 
@@ -1500,26 +1472,84 @@ export class SessionService {
     }
   }
 
+  private async tryHandleGlobalSlashCommand(
+    msg: ParsedImMessage,
+    replyToMessageId: string,
+    fallbackProjectSlug?: string,
+  ): Promise<boolean> {
+    const text = msg.content.trim();
+    if (/^\/help(?:\s|$)/i.test(text)) {
+      const projectList = Object.values(this.registry.projects)
+        .map((p) => `- \`${p.slug}\`（${p.name}）${p.slug === this.registry.defaultProject ? " [默认]" : ""}`)
+        .join("\n");
+      await this.transport.replyTextInThread(
+        replyToMessageId,
+        [
+          `🤖 **Feishu Antigravity Bot 使用指南**`,
+          `- **提需求**：直接发文字/图片/引用/合并转发/飞书文档链接即可启动 Spec 评估（多项目可用 \`#项目slug\` 或 \`/repo slug\` 指定）。`,
+          `- **完整链路**：Spec 评估 → 锁定 Spec → \`/plan\` 生成开发计划 → 锁定 Plan → \`/dev\` 隔离分支自动开发 + 门禁测试 + 独立审查 → 确认推送创建 PR。`,
+          `- **会话指令**：话题内 \`//\` 开头视为旁白忽略；\`/reopen\` 重新激活已锁定 Spec/Plan；\`/projects\` 查看项目列表。`,
+          `- **手动发布**：\`/release dev\` 或 \`/release online\`（仅人工触发 + 二次卡片确认，严格按仓库 \`AGENTS.md\` 执行版本号/Tag/Release Note）。`,
+          ``,
+          `**已配置项目**：`,
+          projectList || "- (无)",
+        ].join("\n"),
+      );
+      return true;
+    }
+
+    if (/^\/projects?(?:\s|$)/i.test(text)) {
+      const lines = Object.values(this.registry.projects).map(
+        (p) =>
+          `- \`${p.slug}\` · **${p.name}** (${p.executionTarget}${p.slug === this.registry.defaultProject ? " · 默认" : ""})`,
+      );
+      await this.transport.replyTextInThread(
+        replyToMessageId,
+        `**可用项目列表**：\n${lines.join("\n") || "- (无)"}`,
+      );
+      return true;
+    }
+
+    const releaseMatch = text.match(/^\/release\s+(dev|online)(?:\s+([\s\S]*))?$/i);
+    if (releaseMatch) {
+      await this.handleReleaseRequest(
+        msg,
+        releaseMatch[1].toLowerCase() as "dev" | "online",
+        (releaseMatch[2] ?? "").trim() || undefined,
+        replyToMessageId,
+        fallbackProjectSlug,
+      );
+      return true;
+    }
+
+    return false;
+  }
+
   private async handleReleaseRequest(
     msg: ParsedImMessage,
     targetEnv: "dev" | "online",
     rawNote?: string,
+    replyToMessageId?: string,
+    fallbackProjectSlug?: string,
   ): Promise<void> {
+    const replyTarget = replyToMessageId ?? msg.messageId;
     if (
       this.config.allowedUserIds.length > 0 &&
       !this.config.allowedUserIds.includes(msg.senderId)
     ) {
       await this.transport
-        .replyTextInThread(msg.messageId, "⚠️ 仅授权白名单用户可发起发布流程。")
+        .replyTextInThread(replyTarget, "⚠️ 仅授权白名单用户可发起发布流程。")
         .catch(() => undefined);
       return;
     }
 
-    const project = this.resolveProjectForNewSession(msg);
+    const project =
+      this.resolveProjectForNewSession(msg) ??
+      (fallbackProjectSlug ? this.registry.projects[fallbackProjectSlug] : undefined);
     if (!project) {
       await this.transport
         .replyTextInThread(
-          msg.messageId,
+          replyTarget,
           "⚠️ 未能确定目标项目，请带上 `#项目slug` 或 `/repo slug`（例如 `/release dev #enterprise-prj-mgmt`）。",
         )
         .catch(() => undefined);
@@ -1529,7 +1559,7 @@ export class SessionService {
     if (project.executionTarget !== "local" || !project.repoDir) {
       await this.transport
         .replyTextInThread(
-          msg.messageId,
+          replyTarget,
           `⚠️ 项目「${project.name}」为云端模式，暂不支持本地手动发布命令。`,
         )
         .catch(() => undefined);
@@ -1571,7 +1601,7 @@ export class SessionService {
       hasCustomCommand: Boolean(project.releaseCommand),
       extraNote,
     });
-    const sent = await this.transport.replyCardInThread(msg.messageId, card);
+    const sent = await this.transport.replyCardInThread(replyTarget, card);
     this.store.updateSession(session.sessionId, {
       activeCardMessageId: sent.messageId,
       updatedAtMs: this.nowMs(),

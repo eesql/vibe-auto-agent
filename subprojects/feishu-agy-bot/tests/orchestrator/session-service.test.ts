@@ -788,6 +788,19 @@ describe("SessionService Orchestrator", () => {
     expect(JSON.stringify(h.updatedCards[h.updatedCards.length - 1].card)).toContain(
       "v1.3.0-dev.1",
     );
+
+    // Sending /release online inside the existing thread also works
+    await h.service.handleMessage(
+      makeMsg({
+        messageId: "om_rel_in_thread",
+        rootId: "om_rel_1",
+        content: "/release online",
+      }),
+    );
+    const inThreadRel = h.store.findSessionByRootMessage("om_rel_in_thread")!;
+    expect(inThreadRel.status).toBe("RELEASE_PENDING");
+    expect(inThreadRel.topicSlug).toBe("online");
+    expect(inThreadRel.projectSlug).toBe("local-app");
     h.store.close();
   });
 });
