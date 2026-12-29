@@ -253,7 +253,38 @@ export function buildReleasePrompt(opts: {
       ? `   - 按规范推送到 dev 对应分支并打 \`-dev.N\` Tag（不触发 online 正式发布、不生成 online Release Note）。`
       : `   - 按规范执行 online 发布、等待发布状态完成、回拉对齐远端指针、打正式 \`vX.Y.Z\` Tag，并在飞书目录生成对应的 \`[online]\` Release Note。`,
     `4. 完成后输出简明中文发布报告：最终版本号、Git Tag、发布状态/Release ID，以及飞书 Release Note 链接（如有）。`,
+    `5. 回复末尾必须附一行结构化状态标签：\`<release_status>succeeded</release_status>\`（仅当真正完成推送/发布）、\`<release_status>aborted</release_status>\`（门禁/工作区检查未通过而主动中止）、或 \`<release_status>failed</release_status>\`（发布过程中报错失败）。`,
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+export type ReleaseOutcomeStatus = "succeeded" | "aborted" | "failed";
+
+const RELEASE_STATUS_TAG_REGEX = /<release_status>\s*(succeeded|aborted|failed)\s*<\/release_status>/i;
+const RELEASE_ABORT_HEURISTIC_REGEX =
+  /(?:发布结果[：:]\s*已中止|已立即中止发布|未执行任何?\s*`?git push`?|未执行推送与打\s*Tag|发布已中止)/i;
+
+export function parseReleaseReply(responseText: string): {
+  status: ReleaseOutcomeStatus;
+  summary: string;
+} {
+  const cleaned = responseText.replace(RELEASE_STATUS_TAG_REGEX, "").trim();
+  const match = responseText.match(RELEASE_STATUS_TAG_REGEX);
+  if (match?.[1]) {
+    return {
+      status: match[1].toLowerCase() as ReleaseOutcomeStatus,
+      summary: cleaned,
+    };
+  }
+  if (RELEASE_ABORT_HEURISTIC_REGEX.test(cleaned)) {
+    return {
+      status: "aborted",
+      summary: cleaned,
+    };
+  }
+  return {
+    status: "succeeded",
+    summary: cleaned,
+  };
 }

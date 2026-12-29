@@ -15,6 +15,7 @@ import {
   extractMarkdownHeadingSlug,
   parseAgyPlanReply,
   parseAgySpecReply,
+  parseReleaseReply,
   parseReviewReply,
 } from "../agy/prompt-builder.js";
 import type { BotConfig, ProjectConfig, ProjectsRegistry } from "../config.js";
@@ -1630,7 +1631,7 @@ export class SessionService {
     );
 
     try {
-      let ok = false;
+      let releaseStatus: "succeeded" | "aborted" | "failed" = "failed";
       let summary = "";
 
       if (project.releaseCommand) {
@@ -1639,7 +1640,7 @@ export class SessionService {
           commands: [`RELEASE_ENV=${targetEnv} ${project.releaseCommand}`],
           timeoutMs: 600_000,
         });
-        ok = res.passed;
+        releaseStatus = res.passed ? "succeeded" : "failed";
         const last = res.results[res.results.length - 1];
         summary = last
           ? `命令：\`${project.releaseCommand}\`（exit=${last.exitCode}）\n\`\`\`\n${last.outputTail.slice(-1500)}\n\`\`\``
@@ -1680,30 +1681,38 @@ export class SessionService {
             },
           }),
         );
-        ok = turn.ok;
-        summary = turn.ok
-          ? turn.response
-          : `执行失败：${turn.error ?? "未知错误"}`;
+        if (turn.ok) {
+          const parsed = parseReleaseReply(turn.response);
+          releaseStatus = parsed.status;
+          summary = parsed.summary;
+        } else {
+          releaseStatus = "failed";
+          summary = `执行失败：${turn.error ?? "未知错误"}`;
+        }
       }
 
+      const ok = releaseStatus === "succeeded";
       this.store.updateSession(sessionId, {
         status: ok ? "RELEASE_DONE" : "FAILED",
         latestDevSummary: summary,
         updatedAtMs: this.nowMs(),
       });
 
+      const progressDoneText =
+        releaseStatus === "succeeded"
+          ? `✅ [${project.name}] ${targetEnv} 发布执行完成`
+          : releaseStatus === "aborted"
+            ? `⚠️ [${project.name}] ${targetEnv} 发布已中止（门禁/校验未通过，未执行推送）`
+            : `❌ [${project.name}] ${targetEnv} 发布失败`;
+
       await this.transport
-        .editMessageText(
-          progressMsg.messageId,
-          ok
-            ? `✅ [${project.name}] ${targetEnv} 发布执行完成`
-            : `❌ [${project.name}] ${targetEnv} 发布失败`,
-        )
+        .editMessageText(progressMsg.messageId, progressDoneText)
         .catch(() => undefined);
 
       const resultCard = buildReleaseResultCard({
         projectName: project.name,
         targetEnv,
+        status: releaseStatus,
         ok,
         summary,
         confirmedByOpenId: operatorId,

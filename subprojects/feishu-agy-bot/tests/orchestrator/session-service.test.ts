@@ -803,4 +803,51 @@ describe("SessionService Orchestrator", () => {
     expect(inThreadRel.projectSlug).toBe("local-app");
     h.store.close();
   });
+
+  it("marks aborted release as warning card (orange) instead of green RELEASE_DONE", async () => {
+    const h = createHarness({
+      agyRunTurn: async () => ({
+        ok: true,
+        conversationId: "conv-rel-abort",
+        response:
+          "### 发布结果：已中止（未执行推送与打 Tag）\n原因：离线单测失败\n<release_status>aborted</release_status>",
+        durationMs: 12,
+        unexpectedDirtyFiles: [],
+      }),
+    });
+
+    (h.service as unknown as { worktreeOps: Record<string, unknown> }).worktreeOps = {
+      ...(h.service as unknown as { worktreeOps: Record<string, unknown> }).worktreeOps,
+      inspectRepoReleaseContext: vi.fn(async () => ({
+        currentBranch: "main",
+        headSha: "abc1234",
+        latestTag: "v1.0.1",
+        packageVersion: "1.0.1",
+      })),
+    };
+
+    await h.service.handleMessage(
+      makeMsg({ messageId: "om_rel_abort", content: "/release dev" }),
+    );
+    const sess = h.store.findSessionByRootMessage("om_rel_abort")!;
+    await h.service.handleCardAction({
+      eventId: "ev_rel_abort",
+      operatorId: "ou_eric",
+      chatId: "oc_p2p_eric",
+      messageId: sess.activeCardMessageId!,
+      token: "tok_abort",
+      actionTag: "button",
+      actionValue: { sessionId: sess.sessionId, action: "confirm_release" },
+      raw: {},
+    });
+    await h.service.drain();
+
+    expect(h.store.getSession(sess.sessionId)?.status).toBe("FAILED");
+    const cardJson = JSON.stringify(h.updatedCards[h.updatedCards.length - 1].card);
+    expect(cardJson).toContain("发布已中止");
+    expect(cardJson).toContain('"template":"orange"');
+    expect(cardJson).not.toContain("<release_status>");
+    expect(h.editedTexts.some((e) => e.text.includes("发布已中止"))).toBe(true);
+    h.store.close();
+  });
 });

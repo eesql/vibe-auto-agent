@@ -957,18 +957,32 @@ export function buildReleaseConfirmCard(opts: {
 export function buildReleaseResultCard(opts: {
   projectName: string;
   targetEnv: "dev" | "online";
+  status?: "succeeded" | "aborted" | "failed";
   ok: boolean;
   summary: string;
   confirmedByOpenId: string;
 }): FeishuCard20 {
+  const resolvedStatus = opts.status ?? (opts.ok ? "succeeded" : "failed");
+  const template =
+    resolvedStatus === "succeeded"
+      ? "green"
+      : resolvedStatus === "aborted"
+        ? "orange"
+        : "red";
+  const label =
+    resolvedStatus === "succeeded"
+      ? "🎉 发布完成"
+      : resolvedStatus === "aborted"
+        ? "⚠️ 发布已中止"
+        : "❌ 发布失败";
   return {
     schema: "2.0",
     config: { width_mode: "fill" },
     header: {
-      template: opts.ok ? "green" : "red",
+      template,
       title: {
         tag: "plain_text",
-        content: `${opts.ok ? "🎉 发布完成" : "❌ 发布失败"} · ${opts.projectName} (${opts.targetEnv})`,
+        content: `${label} · ${opts.projectName} (${opts.targetEnv})`,
       },
     },
     body: {
