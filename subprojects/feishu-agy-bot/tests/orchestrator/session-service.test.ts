@@ -726,8 +726,35 @@ describe("SessionService Orchestrator", () => {
     const doneSess = h.store.getSession(sess.sessionId)!;
     expect(doneSess.status).toBe("PR_CREATED");
     expect(doneSess.prUrl).toBe("https://github.com/org/bio-workbench/pull/88");
+    const prCardJson = JSON.stringify(h.updatedCards[h.updatedCards.length - 1].card);
+    expect(prCardJson).toContain("https://github.com/org/bio-workbench/pull/88");
+    expect(prCardJson).toContain("merge_pr");
+
+    // 4. Click merge_pr -> merges PR, cleans worktree, and marks PR_MERGED
+    const mergePr = vi.fn(async () => ({
+      headSha: "cafebabe",
+      syncedMain: true,
+    }));
+    (h.service as unknown as { worktreeOps: Record<string, unknown> }).worktreeOps = {
+      ...(h.service as unknown as { worktreeOps: Record<string, unknown> }).worktreeOps,
+      mergePrAndSyncMain: mergePr,
+    };
+    await h.service.handleCardAction({
+      eventId: "ev_p2_merge_pr",
+      operatorId: "ou_eric",
+      chatId: "oc_p2p_eric",
+      messageId: doneSess.activeCardMessageId!,
+      token: "t6",
+      actionTag: "button",
+      actionValue: { sessionId: sess.sessionId, action: "merge_pr" },
+      raw: {},
+    });
+    await h.service.drain();
+    expect(mergePr).toHaveBeenCalledTimes(1);
+    expect(cleanupWt).toHaveBeenCalledTimes(1);
+    expect(h.store.getSession(sess.sessionId)?.status).toBe("PR_MERGED");
     expect(JSON.stringify(h.updatedCards[h.updatedCards.length - 1].card)).toContain(
-      "https://github.com/org/bio-workbench/pull/88",
+      "PR 已合并",
     );
     h.store.close();
   });

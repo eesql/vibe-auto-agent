@@ -26,6 +26,7 @@ import {
   createIsolatedWorktree,
   inspectRepoReleaseContext,
   inspectWorktreeChanges,
+  mergePrAndSyncMain,
   runUiVerification,
   runVerifyCommands,
 } from "../dev/worktree-runner.js";
@@ -37,6 +38,7 @@ import {
   buildLockedSpecCard,
   buildPlanReviewCard,
   buildPrCreatedCard,
+  buildPrMergedCard,
   buildProjectSelectCard,
   buildReleaseConfirmCard,
   buildReleaseResultCard,
@@ -82,6 +84,7 @@ export interface WorktreeOps {
   cleanupWorktree: typeof cleanupWorktree;
   runUiVerification?: typeof runUiVerification;
   inspectRepoReleaseContext?: typeof inspectRepoReleaseContext;
+  mergePrAndSyncMain?: typeof mergePrAndSyncMain;
 }
 
 export interface SessionServiceDeps {
@@ -154,6 +157,7 @@ export class SessionService {
       cleanupWorktree,
       runUiVerification,
       inspectRepoReleaseContext,
+      mergePrAndSyncMain,
     };
     this.nowMs = deps.nowMs ?? (() => Date.now());
     this.onError =
@@ -374,8 +378,15 @@ export class SessionService {
       session.status === "SPEC_CONFIRMED" ||
       session.status === "PLAN_CONFIRMED" ||
       session.status === "PR_CREATED" ||
+      session.status === "PR_MERGED" ||
       session.status === "CLOSED"
     ) {
+      if (session.status === "PR_CREATED" && /^\/merge(?:\s|$)/i.test(trimmed)) {
+        this.enqueueForSession(session.sessionId, () =>
+          this.executeMergePr(session.sessionId, msg.senderId),
+        );
+        return;
+      }
       if (!/^\/reopen(?:\s|$)/i.test(trimmed)) {
         return;
       }
@@ -1079,6 +1090,7 @@ export class SessionService {
       actionKind === "confirm_plan" ||
       actionKind === "start_dev" ||
       actionKind === "create_pr" ||
+      actionKind === "merge_pr" ||
       actionKind === "confirm_release"
     ) {
       if (this.config.allowedUserIds.length > 0) {
@@ -1396,6 +1408,16 @@ export class SessionService {
       return;
     }
 
+    if (actionKind === "merge_pr") {
+      if (session.status !== "PR_CREATED") {
+        return;
+      }
+      this.enqueueForSession(sessionId, () =>
+        this.executeMergePr(sessionId, action.operatorId, action.token),
+      );
+      return;
+    }
+
     if (actionKind === "create_pr") {
       if (session.status !== "DEV_WAITING_PR") {
         return;
@@ -1470,6 +1492,70 @@ export class SessionService {
           )
           .catch(() => undefined);
       }
+    }
+  }
+
+  private async executeMergePr(
+    sessionId: string,
+    operatorId: string,
+    callbackToken?: string,
+  ): Promise<void> {
+    const session = this.store.getSession(sessionId);
+    if (!session || session.status !== "PR_CREATED" || !session.prUrl || !session.projectSlug) {
+      return;
+    }
+    const project = this.registry.projects[session.projectSlug];
+    if (!project || !project.repoDir) return;
+
+    const merger = this.worktreeOps.mergePrAndSyncMain ?? mergePrAndSyncMain;
+    try {
+      const merged = await merger({
+        repoDir: project.repoDir,
+        prUrl: session.prUrl,
+        baseBranch: project.baseBranch ?? "main",
+      });
+
+      this.store.updateSession(sessionId, {
+        status: "PR_MERGED",
+        updatedAtMs: this.nowMs(),
+      });
+
+      if (session.worktreePath) {
+        await this.worktreeOps
+          .cleanupWorktree({
+            repoDir: project.repoDir,
+            worktreePath: session.worktreePath,
+          })
+          .catch(() => undefined);
+      }
+
+      const mergedCard = buildPrMergedCard({
+        projectName: project.name,
+        prUrl: session.prUrl,
+        branchName: session.branchName,
+        headSha: merged.headSha,
+        syncedMain: merged.syncedMain,
+        syncWarning: merged.syncWarning,
+        confirmedByOpenId: operatorId,
+      });
+
+      if (callbackToken) {
+        try {
+          await this.transport.updateCardByToken(callbackToken, mergedCard);
+          return;
+        } catch (err) {
+          this.onError(err);
+        }
+      }
+      await this.transport.replyCardInThread(session.rootMessageId, mergedCard);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      await this.transport
+        .replyTextInThread(
+          session.rootMessageId,
+          `❌ 合并 PR 失败：${errMsg}`,
+        )
+        .catch(() => undefined);
     }
   }
 

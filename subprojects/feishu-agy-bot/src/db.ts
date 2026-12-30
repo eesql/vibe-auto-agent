@@ -15,6 +15,7 @@ export type SessionStatus =
   | "DEV_RUNNING"
   | "DEV_WAITING_PR"
   | "PR_CREATED"
+  | "PR_MERGED"
   | "RELEASE_PENDING"
   | "RELEASE_RUNNING"
   | "RELEASE_DONE"

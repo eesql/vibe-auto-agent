@@ -285,6 +285,64 @@ export async function cleanupWorktree(opts: {
   await fs.rm(resolvedWt, { recursive: true, force: true });
 }
 
+export interface PrMergeResult {
+  headSha: string;
+  syncedMain: boolean;
+  syncWarning?: string;
+}
+
+export async function mergePrAndSyncMain(opts: {
+  repoDir: string;
+  prUrl: string;
+  baseBranch: string;
+  execFn?: ExternalExecFn;
+  ghExecFn?: ExternalExecFn;
+}): Promise<PrMergeResult> {
+  const execFn = opts.execFn ?? defaultExternalExec;
+  const ghExecFn = opts.ghExecFn ?? execFn;
+
+  const mergeRes = await ghExecFn(
+    "gh",
+    ["pr", "merge", opts.prUrl, "--merge", "--delete-branch"],
+    opts.repoDir,
+  );
+  if (mergeRes.exitCode !== 0) {
+    throw new Error(
+      `gh pr merge failed (code=${mergeRes.exitCode}): ${redactSecrets(mergeRes.stderr || mergeRes.stdout).trim()}`,
+    );
+  }
+
+  let syncedMain = false;
+  let syncWarning: string | undefined;
+  let headSha = "unknown";
+
+  const statusRes = await execFn("git", ["status", "--porcelain"], opts.repoDir);
+  const fetchRes = await execFn("git", ["fetch", "origin", opts.baseBranch], opts.repoDir);
+  if (fetchRes.exitCode !== 0) {
+    syncWarning = `远端拉取失败：${redactSecrets(fetchRes.stderr || fetchRes.stdout).trim()}`;
+  } else if (statusRes.stdout.trim().length > 0) {
+    syncWarning = `主仓库存在未提交改动，已跳过自动 pull；合并完成后请手动同步 \`${opts.baseBranch}\`。`;
+  } else {
+    const pullRes = await execFn(
+      "git",
+      ["merge", "--ff-only", `origin/${opts.baseBranch}`],
+      opts.repoDir,
+    );
+    if (pullRes.exitCode === 0) {
+      syncedMain = true;
+    } else {
+      syncWarning = `自动 fast-forward 失败：${redactSecrets(pullRes.stderr || pullRes.stdout).trim()}`;
+    }
+  }
+
+  const shaRes = await execFn("git", ["rev-parse", "--short", "HEAD"], opts.repoDir);
+  if (shaRes.exitCode === 0 && shaRes.stdout.trim()) {
+    headSha = shaRes.stdout.trim();
+  }
+
+  return { headSha, syncedMain, syncWarning };
+}
+
 export interface UiVerificationResult {
   passed: boolean;
   exitCode: number;

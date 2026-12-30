@@ -862,6 +862,83 @@ export function buildPrCreatedCard(opts: {
       elements: [
         {
           tag: "markdown",
+          content: `${lines.join("\n")}\n\n确认 Review 无误后可直接点击下方按钮合并 PR 并同步主干，随后可发 \`/release dev\`。`,
+        },
+        {
+          tag: "column_set",
+          flex_mode: "none",
+          columns: [
+            {
+              tag: "column",
+              width: "auto",
+              elements: [
+                {
+                  tag: "button",
+                  type: "primary",
+                  text: { tag: "plain_text", content: "🔀 确认合并 PR" },
+                  behaviors: [
+                    {
+                      type: "callback",
+                      value: { sessionId: opts.sessionId, action: "merge_pr" },
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              tag: "column",
+              width: "auto",
+              elements: [
+                {
+                  tag: "button",
+                  type: "default",
+                  text: { tag: "plain_text", content: "🗑️ 关闭并清理" },
+                  behaviors: [
+                    {
+                      type: "callback",
+                      value: { sessionId: opts.sessionId, action: "close_session" },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+export function buildPrMergedCard(opts: {
+  projectName: string;
+  prUrl: string;
+  branchName?: string;
+  headSha: string;
+  syncedMain: boolean;
+  syncWarning?: string;
+  confirmedByOpenId: string;
+}): FeishuCard20 {
+  const lines = [
+    `- **Pull Request**：${opts.prUrl}（已合并并删除远端分支）`,
+    opts.branchName ? `- **来源分支**：\`${opts.branchName}\`` : undefined,
+    `- **主干状态**：${opts.syncedMain ? `✅ 已同步至 \`${opts.headSha}\`` : `⚠️ 未自动同步（当前 \`${opts.headSha}\`）`}`,
+    opts.syncWarning ? `- **提示**：${opts.syncWarning}` : undefined,
+    `- **操作人**：\`${opts.confirmedByOpenId}\``,
+    ``,
+    `下一步可在当前话题直接发送 \`/release dev\` 进行内测发布。`,
+  ].filter(Boolean);
+
+  return {
+    schema: "2.0",
+    config: { width_mode: "fill" },
+    header: {
+      template: "green",
+      title: { tag: "plain_text", content: `✅ PR 已合并 · ${opts.projectName}` },
+    },
+    body: {
+      elements: [
+        {
+          tag: "markdown",
           content: lines.join("\n"),
         },
       ],
