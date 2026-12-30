@@ -129,6 +129,14 @@ function sanitizeBranchToken(raw: string | undefined, fallback: string): string 
   return ascii || fallback;
 }
 
+function normalizeSlashText(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:\*\*|__|`|\\\*)+/, "")
+    .replace(/(?:\*\*|__|`|\\\*)+$/, "")
+    .trim();
+}
+
 export class SessionService {
   private readonly config: BotConfig;
   private readonly registry: ProjectsRegistry;
@@ -330,7 +338,7 @@ export class SessionService {
     session: SessionRecord,
     msg: ParsedImMessage,
   ): Promise<void> {
-    const trimmed = msg.content.trim();
+    const trimmed = normalizeSlashText(msg.content);
     if (trimmed.startsWith("//")) {
       return;
     }
@@ -1564,7 +1572,7 @@ export class SessionService {
     replyToMessageId: string,
     fallbackProjectSlug?: string,
   ): Promise<boolean> {
-    const text = msg.content.trim();
+    const text = normalizeSlashText(msg.content);
     if (/^\/help(?:\s|$)/i.test(text)) {
       const projectList = Object.values(this.registry.projects)
         .map((p) => `- \`${p.slug}\`（${p.name}）${p.slug === this.registry.defaultProject ? " [默认]" : ""}`)
